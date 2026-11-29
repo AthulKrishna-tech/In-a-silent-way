@@ -1,0 +1,48 @@
+/* These three lines load all of Tailwind's styles into your app. */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+  Dark-mode filter for OpenStreetMap tiles.
+
+  OSM tiles are light-coloured by default. We apply a CSS filter to the
+  Leaflet tile pane (the layer that holds all the map images) to invert
+  the colours and rotate the hue, which turns the light map dark while
+  keeping roads and labels readable.
+
+  Breakdown of each filter step:
+    invert(100%)         — flips light ↔ dark (white becomes black, etc.)
+    hue-rotate(180deg)   — corrects the colour shift that invert introduces
+    brightness(95%)      — pulls back a touch of brightness so it's not too dim
+    contrast(90%)        — softens contrast slightly so it feels like a game map
+
+  .leaflet-tile-pane is the specific div Leaflet uses for map tile images.
+  Targeting it means UI overlays (markers, polygons, zoom controls) are
+  NOT filtered and keep their true colours.
+*/
+.leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+}
+
+/*
+  Beatbox Studio animations (JoJo-style "pose" while a loop is playing).
+  0.5s matches one beat at 120 BPM, so the characters bob in time.
+*/
+@keyframes jojo-bob {
+  from { transform: translateY(0) rotate(-1.5deg) scale(1); }
+  to   { transform: translateY(-5px) rotate(1.5deg) scale(1.05); }
+}
+.character-playing {
+  animation: jojo-bob 0.5s ease-in-out infinite alternate;
+}
+
+/* The "ゴゴゴ" menacing text shakes while playing */
+@keyframes jojo-shake {
+  0%, 100% { transform: translate(0, 0); }
+  25%      { transform: translate(-1px, 1px); }
+  75%      { transform: translate(1px, -1px); }
+}
+.jojo-menacing {
+  animation: jojo-shake 0.15s linear infinite;
+}

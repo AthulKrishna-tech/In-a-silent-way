@@ -1,0 +1,3 @@
+- Build this as a simple, beginner-friendly React web app using Vite.
+- Use Tailwind CSS for styling.
+- Keep the code simple, well-commented, and easy for a first-year student to understand.
