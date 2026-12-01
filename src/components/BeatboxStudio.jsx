@@ -1,375 +1,341 @@
 // BeatboxStudio.jsx — the Incredibox-style stage for "In a Silent Way"
 //
 // What this file does:
-//   1. Shows 8 characters. Each one is a looping pattern made with Tone.js
-//      (all sounds are synthesized in code, so there are no audio files).
-//   2. Locked characters cost Music Tokens. Clicking one spends the tokens.
-//   3. Clicking an unlocked character turns its loop on or off.
-//      Every loop is scheduled on Tone's Transport at 120 BPM, and new loops
-//      start on the next bar so everything stays in sync.
-//   4. "Stop All" clears the stage.
+//   1. Shows 5 music themes (Stand Synth, Jazz, Rock, Lo-Fi Chill, Dark Synth).
+//      The sounds for each theme live in src/music/themes/.
+//   2. Shows 12 pads per theme: 2 free starters, 6 standard pads, two
+//      premium evolutions (Master and Grand Encore) and two endgame Mythic
+//      pads (built in src/music/evolutions.js). Unlocks are PER THEME:
+//      buying a pad in Jazz doesn't unlock the same pad in Rock.
+//   3. Clicking a locked pad spends Music Tokens to unlock it.
+//      Clicking an unlocked slot turns its loop on or off.
+//      Locked slots have a "Preview (5s)" button to hear them before buying.
+//   4. All loops run on Tone's Transport at 120 BPM. New loops, previews and
+//      theme switches start on the next bar, so everything stays in sync.
+//      Each slot also has a note speed (0.5x, 1x, 2x) that makes its notes
+//      come slower or faster while staying on the beat.
+//   5. "Stop All" clears the stage. In Demo Mode, "Unlock All Beats" opens
+//      every slot for free.
 
 import { useEffect, useRef, useState } from 'react'
 import * as Tone from 'tone'
+import { THEMES, getTheme } from '../music/themes'
+import { withNoteSpeed } from '../music/patterns'
+import { ALL_UNLOCK_KEYS, SLOTS, isSlotUnlocked, unlockKey } from '../music/pads'
 
 // ─── Settings ───────────────────────────────────────────────────────────────
 const BPM = 120
 
-// The two free characters every player starts with.
-// App.jsx imports this so new players (and the Demo Sandbox) start with them.
-export const STARTER_IDS = ['kick', 'hihat']
+// How long a stopped instrument is kept so its last notes can ring out
+const FADE_SECONDS = 4
 
-// ─── Pattern helpers ────────────────────────────────────────────────────────
-// A Tone.Part plays a list of events in a loop.
-// Each event looks like { time: '0:1:2', ... }. Time is "bar:beat:sixteenth".
-// The callback runs at every event, and Tone gives it the exact audio time.
-function makeLoop(callback, events, loopLength) {
-  const part = new Tone.Part(callback, events)
-  part.loop = true
-  part.loopEnd = loopLength // e.g. '1m' = 1 measure, '2m' = 2 measures
-  return part
-}
+// How long a locked slot plays when previewed
+const PREVIEW_SECONDS = 5
 
-// ─── The 8 characters ───────────────────────────────────────────────────────
-// Each character has a build(out) function. It creates the instrument and the
-// looping pattern, and returns:
-//   part    — the looping pattern (Tone.Part)
-//   nodes   — everything we must dispose of later
-//   silence — (optional) cuts off any notes that are still ringing
-// "out" is the shared output that all characters connect to.
-const CHARACTERS = [
-  // 1. Sandman Kick — a steady four-on-the-floor thump
-  {
-    id: 'kick',
-    name: 'Sandman Kick',
-    cost: 0,
-    emoji: '🥁',
-    color: '#f97316',
-    build(out) {
-      const kick = new Tone.MembraneSynth({
-        pitchDecay: 0.05,
-        octaves: 6,
-        envelope: { attack: 0.001, decay: 0.4, sustain: 0, release: 0.1 },
-      }).connect(out)
-      kick.volume.value = -4
+// Note-speed choices for each slot (1 = normal)
+const NOTE_SPEEDS = [0.5, 1, 2]
 
-      const events = [
-        { time: '0:0', velocity: 1 },
-        { time: '0:1', velocity: 0.8 },
-        { time: '0:2', velocity: 0.9 },
-        { time: '0:3', velocity: 0.8 },
-        { time: '0:3:2', velocity: 0.45 }, // quiet ghost note
-      ]
-      const part = makeLoop(
-        (time, ev) => kick.triggerAttackRelease('C1', '8n', time, ev.velocity),
-        events,
-        '1m'
-      )
-      return { part, nodes: [kick] }
-    },
-  },
+// The master "tension" filter: wide open normally, pulsing between these
+// two values while the player is outside drawing a capture trail
+const OPEN_FILTER_HZ = 20000
+const TENSION_HIGH_HZ = 2400
+const TENSION_LOW_HZ = 700
 
-  // 2. Desert Hi-Hats — quick eighth-note ticks, louder on the off-beats
-  {
-    id: 'hihat',
-    name: 'Desert Hi-Hats',
-    cost: 0,
-    emoji: '🏜️',
-    color: '#facc15',
-    build(out) {
-      const filter = new Tone.Filter(7000, 'highpass').connect(out)
-      const hat = new Tone.NoiseSynth({
-        noise: { type: 'white' },
-        envelope: { attack: 0.001, decay: 0.05, sustain: 0 },
-      }).connect(filter)
-      hat.volume.value = -14
-
-      const events = []
-      for (let beat = 0; beat < 4; beat++) {
-        events.push({ time: `0:${beat}:0`, velocity: 0.4 })
-        events.push({ time: `0:${beat}:2`, velocity: 0.9 })
-      }
-      const part = makeLoop(
-        (time, ev) => hat.triggerAttackRelease('32n', time, ev.velocity),
-        events,
-        '1m'
-      )
-      return { part, nodes: [hat, filter] }
-    },
-  },
-
-  // 3. Sub Bassline — deep sine notes in C minor, two measures long
-  {
-    id: 'bass',
-    name: 'Sub Bassline',
-    cost: 5.0,
-    emoji: '🔊',
-    color: '#3b82f6',
-    build(out) {
-      const bass = new Tone.Synth({
-        oscillator: { type: 'sine' },
-        envelope: { attack: 0.01, decay: 0.2, sustain: 0.6, release: 0.25 },
-      }).connect(out)
-      bass.volume.value = -4
-
-      const events = [
-        { time: '0:0', note: 'C2', length: '4n.' },
-        { time: '0:1:2', note: 'C2', length: '8n' },
-        { time: '0:2:2', note: 'Eb2', length: '8n' },
-        { time: '0:3:2', note: 'G2', length: '8n' },
-        { time: '1:0', note: 'Ab1', length: '4n.' },
-        { time: '1:1:2', note: 'Ab1', length: '8n' },
-        { time: '1:2:2', note: 'Bb1', length: '8n' },
-        { time: '1:3:2', note: 'G1', length: '8n' },
-      ]
-      const part = makeLoop(
-        (time, ev) => bass.triggerAttackRelease(ev.note, ev.length, time),
-        events,
-        '2m'
-      )
-      return { part, nodes: [bass] }
-    },
-  },
-
-  // 4. Silent Echo Synth — sparse notes that bounce back through a delay
-  {
-    id: 'echo',
-    name: 'Silent Echo Synth',
-    cost: 10.0,
-    emoji: '🌌',
-    color: '#a855f7',
-    build(out) {
-      const delay = new Tone.FeedbackDelay('8n.', 0.5).connect(out)
-      delay.wet.value = 0.5
-      const synth = new Tone.Synth({
-        oscillator: { type: 'triangle' },
-        envelope: { attack: 0.01, decay: 0.2, sustain: 0.3, release: 0.5 },
-      }).connect(delay)
-      synth.volume.value = -12
-
-      const events = [
-        { time: '0:0', note: 'G4' },
-        { time: '0:2', note: 'Bb4' },
-        { time: '1:0', note: 'C5' },
-        { time: '1:1:2', note: 'Eb5' },
-        { time: '1:3', note: 'D5' },
-      ]
-      const part = makeLoop(
-        (time, ev) => synth.triggerAttackRelease(ev.note, '8n', time),
-        events,
-        '2m'
-      )
-      return { part, nodes: [synth, delay] }
-    },
-  },
-
-  // 5. Steel Ball Arpeggio — fast sixteenth notes that climb and fall
-  {
-    id: 'arp',
-    name: 'Steel Ball Arpeggio',
-    cost: 18.0,
-    emoji: '⚙️',
-    color: '#94a3b8',
-    build(out) {
-      const filter = new Tone.Filter(3200, 'lowpass').connect(out)
-      const synth = new Tone.Synth({
-        oscillator: { type: 'square' },
-        envelope: { attack: 0.005, decay: 0.15, sustain: 0, release: 0.1 },
-      }).connect(filter)
-      synth.volume.value = -18
-
-      // Measure 1 outlines C minor, measure 2 outlines A-flat major.
-      const shapes = [
-        ['C4', 'Eb4', 'G4', 'Bb4', 'C5', 'Bb4', 'G4', 'Eb4'],
-        ['Ab3', 'C4', 'Eb4', 'G4', 'Ab4', 'G4', 'Eb4', 'C4'],
-      ]
-      const events = []
-      for (let bar = 0; bar < 2; bar++) {
-        for (let i = 0; i < 16; i++) {
-          events.push({
-            time: `${bar}:${Math.floor(i / 4)}:${i % 4}`,
-            note: shapes[bar][i % 8],
-          })
-        }
-      }
-      const part = makeLoop(
-        (time, ev) => synth.triggerAttackRelease(ev.note, '16n', time),
-        events,
-        '2m'
-      )
-      return { part, nodes: [synth, filter] }
-    },
-  },
-
-  // 6. Stand Cry Lead — a bold, bright melody
-  {
-    id: 'lead',
-    name: 'Stand Cry Lead',
-    cost: 30.0,
-    emoji: '⚡',
-    color: '#ef4444',
-    build(out) {
-      const synth = new Tone.FMSynth({
-        harmonicity: 2,
-        modulationIndex: 6,
-        envelope: { attack: 0.02, decay: 0.2, sustain: 0.5, release: 0.4 },
-        modulationEnvelope: { attack: 0.02, decay: 0.3, sustain: 0.4, release: 0.4 },
-      }).connect(out)
-      synth.volume.value = -14
-
-      const events = [
-        { time: '0:0', note: 'G4', length: '4n.' },
-        { time: '0:1:2', note: 'Bb4', length: '8n' },
-        { time: '0:2', note: 'C5', length: '4n' },
-        { time: '0:3', note: 'Eb5', length: '4n' },
-        { time: '1:0', note: 'D5', length: '4n.' },
-        { time: '1:1:2', note: 'C5', length: '8n' },
-        { time: '1:2', note: 'Bb4', length: '4n' },
-        { time: '1:3', note: 'G4', length: '4n' },
-      ]
-      const part = makeLoop(
-        (time, ev) => synth.triggerAttackRelease(ev.note, ev.length, time),
-        events,
-        '2m'
-      )
-      return { part, nodes: [synth] }
-    },
-  },
-
-  // 7. Canyon Pad — slow, warm chords that change every measure
-  {
-    id: 'pad',
-    name: 'Canyon Pad',
-    cost: 50.0,
-    emoji: '🏔️',
-    color: '#14b8a6',
-    build(out) {
-      const filter = new Tone.Filter(1500, 'lowpass').connect(out)
-      const pad = new Tone.PolySynth(Tone.Synth, {
-        oscillator: { type: 'triangle' },
-        envelope: { attack: 1.0, decay: 0.3, sustain: 0.8, release: 1.5 },
-      }).connect(filter)
-      pad.volume.value = -16
-
-      const events = [
-        { time: '0:0', notes: ['C3', 'Eb3', 'G3'] },
-        { time: '1:0', notes: ['Ab2', 'C3', 'Eb3'] },
-        { time: '2:0', notes: ['Eb3', 'G3', 'Bb3'] },
-        { time: '3:0', notes: ['Bb2', 'D3', 'F3'] },
-      ]
-      const part = makeLoop(
-        (time, ev) => pad.triggerAttackRelease(ev.notes, '1m', time),
-        events,
-        '4m'
-      )
-      return { part, nodes: [pad, filter], silence: () => pad.releaseAll() }
-    },
-  },
-
-  // 8. In a Silent Way Choir — a wide, airy chord stack
-  {
-    id: 'choir',
-    name: 'In a Silent Way Choir',
-    cost: 80.0,
-    emoji: '🎼',
-    color: '#ec4899',
-    build(out) {
-      const filter = new Tone.Filter(1100, 'lowpass').connect(out)
-      const vibrato = new Tone.Vibrato(5, 0.12).connect(filter)
-      const choir = new Tone.PolySynth(Tone.Synth, {
-        oscillator: { type: 'fatsawtooth', count: 3, spread: 25 },
-        envelope: { attack: 1.2, decay: 0.3, sustain: 0.8, release: 2 },
-      }).connect(vibrato)
-      choir.volume.value = -20
-
-      const events = [
-        { time: '0:0', notes: ['C4', 'G4', 'Eb5'] },
-        { time: '2:0', notes: ['Bb3', 'F4', 'D5'] },
-      ]
-      const part = makeLoop(
-        (time, ev) => choir.triggerAttackRelease(ev.notes, '2m', time),
-        events,
-        '4m'
-      )
-      return {
-        part,
-        nodes: [choir, vibrato, filter],
-        silence: () => choir.releaseAll(),
-      }
-    },
-  },
-]
+// The 12 pads and their prices live in src/music/pads.js (shared with
+// App.jsx and the achievements). Badge labels for the premium tiers:
+const TIER_LABELS = { master: 'Master', encore: 'Encore', mythic: 'Mythic' }
 
 // ─── The component ──────────────────────────────────────────────────────────
 // Props:
-//   tokens         — how many Music Tokens the player has
-//   unlockedIds    — list of character ids the player owns
-//   onUnlock(id, cost) — asks App to spend tokens; returns true if it worked
-function BeatboxStudio({ tokens, unlockedIds, onUnlock }) {
-  // Which characters are playing right now (used to draw the glow)
+//   tokens              — how many Music Tokens the player has
+//   unlockedIds         — list of "themeId:padId" keys the player owns
+//   onUnlock(key, cost) — asks App to spend tokens; returns true if it worked
+//   onUnlockAll()       — only given in Demo Mode: unlocks every pad in every theme
+//   themeId            — the selected theme
+//   onThemeChange(id)  — tells App the player picked another theme
+//   accentColor        — the player's color: tints the glow of playing pads
+//   tension            — true while the player is out drawing a capture trail
+//   claimBurstId       — goes up on every claim: plays a soft chime
+function BeatboxStudio({
+  tokens, unlockedIds, onUnlock, onUnlockAll, themeId, onThemeChange,
+  accentColor = '#8b5cf6', tension = false, claimBurstId = 0,
+}) {
+  const theme = getTheme(themeId)
+
+  // Which slots are playing right now (used to draw the glow)
   const [playingIds, setPlayingIds] = useState([])
+
+  // Which locked slot is being previewed (null = none)
+  const [previewId, setPreviewId] = useState(null)
 
   // A short message under the stage ("Unlocked!", "Need more tokens", ...)
   const [message, setMessage] = useState('')
+
+  // Each slot's note speed, e.g. { bass: 2 }. Slots not listed play at 1x.
+  // The ref copy is what the audio code reads, so it is always up to date.
+  const [noteSpeeds, setNoteSpeeds] = useState({})
+  const noteSpeedsRef = useRef({})
 
   // The same playing list in a ref, so click handlers always see the latest value
   const playingRef = useRef([])
 
   // Tone.js objects live in refs: they are not shown on screen, so changing
   // them should not re-render the component.
-  const masterRef = useRef(null)   // shared output
-  const tracksRef = useRef({})     // id → { part, nodes, silence }
+  const masterRef = useRef(null)          // shared output: { input, nodes }
+  const tracksRef = useRef({})            // slot id → the track playing in that slot
+  const retiringRef = useRef(new Set())   // stopped tracks that are still fading out
+  const previewRef = useRef(null)         // { slotId, track, timer } while previewing
+  const tensionRef = useRef(tension)      // is the player out drawing a trail?
+  const tensionLoopRef = useRef(null)     // the beat-by-beat filter dip (Tone.Loop)
+  const burstRef = useRef(null)           // { chime, filter } for the soft claim chime
+
+  const isEverythingUnlocked = ALL_UNLOCK_KEYS.every((key) => unlockedIds.includes(key))
 
   // ── Shared output (created the first time it is needed) ───────────────────
-  // A limiter stops many loud loops from clipping the speakers.
+  // All loops → tension filter → compressor → limiter → speakers.
+  //   - The tension filter is wide open normally; while the player is out
+  //     drawing a capture trail it pulses lower to build suspense.
+  //   - A gentle compressor glues the loops together and adds punch.
+  //   - A limiter stops many loud loops from clipping the speakers.
   function getMaster() {
     if (!masterRef.current) {
-      masterRef.current = new Tone.Limiter(-3).toDestination()
+      const limiter = new Tone.Limiter(-2).toDestination()
+      const compressor = new Tone.Compressor({
+        threshold: -18,
+        ratio: 3,
+        attack: 0.01,
+        release: 0.2,
+      }).connect(limiter)
+      const tensionFilter = new Tone.Filter(OPEN_FILTER_HZ, 'lowpass').connect(compressor)
+      masterRef.current = {
+        input: tensionFilter,
+        tensionFilter,
+        nodes: [tensionFilter, compressor, limiter],
+      }
+      if (tensionRef.current) setTension(true) // the player was already outside
     }
-    return masterRef.current
+    return masterRef.current.input
   }
 
-  // ── Build a character's instrument + loop the first time it is played ─────
-  function getTrack(character) {
-    if (!tracksRef.current[character.id]) {
-      tracksRef.current[character.id] = character.build(getMaster())
+  // ── Map → music: tension while a capture trail is open ────────────────────
+  // On every beat the filter dips from bright to dark, so the whole mix
+  // "breathes" nervously. When the trail closes, the filter opens again.
+  function setTension(on) {
+    try {
+      const master = masterRef.current
+      if (!master) return // no music has been made yet
+      const frequency = master.tensionFilter.frequency
+
+      if (on && !tensionLoopRef.current) {
+        tensionLoopRef.current = new Tone.Loop((time) => {
+          frequency.cancelScheduledValues(time)
+          frequency.setValueAtTime(TENSION_HIGH_HZ, time)
+          frequency.exponentialRampToValueAtTime(TENSION_LOW_HZ, time + 0.4)
+        }, '4n').start()
+      } else if (!on && tensionLoopRef.current) {
+        tensionLoopRef.current.dispose()
+        tensionLoopRef.current = null
+        frequency.cancelScheduledValues(Tone.now())
+        frequency.rampTo(OPEN_FILTER_HZ, 0.6)
+      }
+    } catch (err) {
+      console.warn('Tension effect failed:', err) // the music just stays as it is
     }
-    return tracksRef.current[character.id]
   }
 
-  // ── Start one loop, synced to the Transport ───────────────────────────────
-  function startTrack(character) {
+  // ── Map → music: a soft, warm chime when turf is claimed ──────────────────
+  // A gentle major-7th-plus-9th chord (root, 3rd, 5th, 7th, 9th) on the
+  // current theme's root note, played on a soft triangle synth behind a warm
+  // 900 Hz low-pass filter. The notes are rolled 60 ms apart for a shimmer.
+  // It plays right away, even with no loops on.
+  const CHIME_INTERVALS = [0, 4, 7, 11, 14] // semitones above the root
+
+  function playVictoryBurst() {
+    try {
+      if (Tone.getContext().state !== 'running') return // audio not started yet
+      getMaster()
+      if (!burstRef.current) {
+        const filter = new Tone.Filter(900, 'lowpass').connect(masterRef.current.input)
+        const chime = new Tone.PolySynth(Tone.Synth, {
+          oscillator: { type: 'triangle' },
+          envelope: { attack: 0.08, decay: 0.3, sustain: 0.4, release: 0.6 },
+        }).connect(filter)
+        chime.volume.value = -17
+        burstRef.current = { chime, filter }
+      }
+
+      // The theme's root note, moved into octave 4 so the chime sits mid-range
+      const rootMidi = 60 + (Tone.Frequency(theme.slots.encore.chords[0][0]).toMidi() % 12)
+      const start = Tone.now() + 0.02
+      CHIME_INTERVALS.forEach((interval, i) => {
+        const note = Tone.Frequency(rootMidi + interval, 'midi').toNote()
+        burstRef.current.chime.triggerAttackRelease(note, 0.5, start + i * 0.06, 0.7)
+      })
+    } catch (err) {
+      console.warn('Claim chime failed:', err)
+    }
+  }
+
+  // Run the tension effect when the map says a trail opened or closed
+  useEffect(() => {
+    tensionRef.current = tension
+    setTension(tension)
+  }, [tension])
+
+  // Play the victory burst each time the claim counter goes up
+  const lastBurstIdRef = useRef(claimBurstId)
+  useEffect(() => {
+    if (claimBurstId === lastBurstIdRef.current) return
+    lastBurstIdRef.current = claimBurstId
+    playVictoryBurst()
+  }, [claimBurstId])
+
+  // ── Build one slot's instrument + loop, at that slot's note speed ─────────
+  function buildTrack(slotId, themeToUse, speed = noteSpeedsRef.current[slotId] || 1) {
+    Tone.getTransport().bpm.value = BPM // note lengths like '8n' depend on the tempo
+    const track = themeToUse.slots[slotId].build(getMaster())
+    return withNoteSpeed(track, speed)
+  }
+
+  // ── The transport time of the next bar line ───────────────────────────────
+  function nextBar() {
+    const transport = Tone.getTransport()
+    const bar = Tone.Time('1m').toSeconds()
+    return Math.ceil((transport.seconds + 0.05) / bar) * bar
+  }
+
+  // ── Start a track at transport time `at`, in step with the bar count ──────
+  // The offset makes a 4-bar loop that starts on bar 6 begin at its own
+  // bar 2 (6 ÷ 4 leaves 2). That way every loop agrees on which chord
+  // the song is on, no matter when it was switched on.
+  function startTrackAt(track, at) {
+    const loopSeconds = Tone.Time(track.length).toSeconds()
+    track.part.start(at, at % loopSeconds)
+  }
+
+  // ── Start a track: on the next bar, or right away if nothing is playing ───
+  // Returns the transport time the track starts at.
+  function launchTrack(track) {
     const transport = Tone.getTransport()
     transport.bpm.value = BPM
-    const track = getTrack(character)
 
     if (transport.state !== 'started') {
-      // Nothing is playing yet: start the clock and the loop together.
+      // Nothing is playing: throw away anything still fading out (so it can't
+      // replay when the clock restarts), then start the clock with this loop.
+      Array.from(retiringRef.current).forEach(disposeTrack)
       track.part.start(0)
       transport.start('+0.1')
+      return 0
+    }
+
+    const at = nextBar()
+    startTrackAt(track, at)
+    return at
+  }
+
+  // ── Free a track's memory for good ────────────────────────────────────────
+  function disposeTrack(track) {
+    if (track.disposed) return
+    track.disposed = true
+    clearTimeout(track.disposeTimer)
+    retiringRef.current.delete(track)
+    if (track.silenceEventId !== undefined) {
+      Tone.getTransport().clear(track.silenceEventId)
+    }
+    track.part.dispose()
+    track.nodes.forEach((node) => node.dispose())
+  }
+
+  // ── Stop a track and throw it away a few seconds later ────────────────────
+  // at = transport time to stop at, or null to stop right now.
+  // Waiting before disposing lets the last notes ring out naturally.
+  function retireTrack(track, at = null) {
+    const transport = Tone.getTransport()
+
+    if (at === null) {
+      track.part.stop()
+      if (track.silence) track.silence()
     } else {
-      // Music is already playing: wait for the next measure so the new
-      // loop lines up perfectly with the others.
-      const measure = Tone.Time('1m').toSeconds()
-      const next = Math.ceil((transport.seconds + 0.05) / measure) * measure
-      track.part.start(next)
+      track.part.stop(at)
+      if (track.silence) {
+        track.silenceEventId = transport.scheduleOnce((time) => track.silence(time), at)
+      }
+    }
+
+    retiringRef.current.add(track)
+    const secondsUntilStop = at === null ? 0 : Math.max(0, at - transport.seconds)
+    track.disposeTimer = setTimeout(
+      () => disposeTrack(track),
+      (secondsUntilStop + FADE_SECONDS) * 1000
+    )
+  }
+
+  // ── Stop the clock if nothing is left to play ─────────────────────────────
+  function stopClockIfSilent() {
+    if (playingRef.current.length === 0 && !previewRef.current) {
+      Tone.getTransport().stop()
     }
   }
 
-  // ── Stop one loop ─────────────────────────────────────────────────────────
-  function stopTrack(id) {
-    const track = tracksRef.current[id]
-    if (!track) return
-    track.part.stop()
-    if (track.silence) track.silence()
+  // ── Stop one slot's loop ──────────────────────────────────────────────────
+  function stopSlot(slotId) {
+    const track = tracksRef.current[slotId]
+    delete tracksRef.current[slotId]
+    if (track) retireTrack(track)
+  }
+
+  // ── Preview: play a locked slot for 5 seconds ─────────────────────────────
+  // The preview joins the current mix on the next bar (or starts the clock),
+  // so you hear exactly how it would sound with what's already playing.
+  async function startPreview(slot) {
+    try {
+      await Tone.start() // browsers only allow audio after a click
+      stopPreview()      // only one preview at a time
+
+      const track = buildTrack(slot.id, theme)
+      const at = launchTrack(track)
+      retireTrack(track, at + PREVIEW_SECONDS) // schedule its stop right away
+
+      const transport = Tone.getTransport()
+      const msLeft = (Math.max(0, at - transport.seconds) + PREVIEW_SECONDS) * 1000
+      const timer = setTimeout(finishPreview, msLeft + 100)
+
+      previewRef.current = { slotId: slot.id, track, timer }
+      setPreviewId(slot.id)
+      setMessage(`🎧 Previewing ${theme.slots[slot.id].name} for ${PREVIEW_SECONDS} seconds…`)
+    } catch (err) {
+      console.error('Preview error:', err)
+      setMessage(`Audio error: ${err.message}`)
+    }
+  }
+
+  // The preview's 5 seconds are over
+  function finishPreview() {
+    const preview = previewRef.current
+    if (!preview) return
+    clearTimeout(preview.timer)
+    previewRef.current = null
+    setPreviewId(null)
+    setMessage('')
+    stopClockIfSilent()
+  }
+
+  // End a preview early (another preview, Stop All, theme switch, ...)
+  function stopPreview() {
+    const preview = previewRef.current
+    if (!preview) return
+    disposeTrack(preview.track)
+    finishPreview()
   }
 
   // ── Clear every loop and stop the clock ───────────────────────────────────
   function stopAll() {
-    playingRef.current.forEach(stopTrack)
+    stopPreview()
+    Object.keys(tracksRef.current).forEach(stopSlot)
     playingRef.current = []
     setPlayingIds([])
     Tone.getTransport().stop()
+    setMessage('')
   }
 
   // ── Clean up when the studio leaves the screen ────────────────────────────
@@ -380,33 +346,124 @@ function BeatboxStudio({ tokens, unlockedIds, onUnlock }) {
     return () => {
       const transport = Tone.getTransport()
       transport.stop()
-      transport.cancel()
-      Object.values(tracksRef.current).forEach((track) => {
-        if (track.silence) track.silence()
-        track.part.dispose()
-        track.nodes.forEach((node) => node.dispose())
-      })
+      if (previewRef.current) clearTimeout(previewRef.current.timer)
+      previewRef.current = null
+      Object.values(tracksRef.current).forEach(disposeTrack)
+      Array.from(retiringRef.current).forEach(disposeTrack)
       tracksRef.current = {}
       playingRef.current = []
+      try {
+        if (tensionLoopRef.current) tensionLoopRef.current.dispose()
+        tensionLoopRef.current = null
+        if (burstRef.current) {
+          burstRef.current.chime.dispose()
+          burstRef.current.filter.dispose()
+          burstRef.current = null
+        }
+      } catch (err) {
+        console.warn('Studio cleanup failed:', err)
+      }
+      transport.cancel()
       if (masterRef.current) {
-        masterRef.current.dispose()
+        masterRef.current.nodes.forEach((node) => node.dispose())
         masterRef.current = null
       }
     }
   }, [])
 
-  // ── Click on a character ──────────────────────────────────────────────────
-  async function handleCharacterClick(character) {
-    const isUnlocked = unlockedIds.includes(character.id)
+  // ── Click on a theme button ───────────────────────────────────────────────
+  // Playing slots swap to the new theme's instruments on the next bar:
+  // the old loops stop exactly when the new ones start.
+  function handleThemeClick(newTheme) {
+    if (newTheme.id === theme.id) return
 
-    // Locked: try to buy it
-    if (!isUnlocked) {
-      const bought = onUnlock(character.id, character.cost)
-      if (bought) {
-        setMessage(`🔓 Unlocked ${character.name}! Click it to play.`)
+    try {
+      stopPreview() // a preview belongs to the old theme
+      const transport = Tone.getTransport()
+      if (transport.state === 'started' && playingRef.current.length > 0) {
+        const at = nextBar()
+        const stillPlaying = []
+
+        playingRef.current.forEach((slotId) => {
+          const oldTrack = tracksRef.current[slotId]
+          if (oldTrack) retireTrack(oldTrack, at)
+          delete tracksRef.current[slotId]
+
+          // Unlocks are per theme: a pad you own here may be locked there
+          const slot = SLOTS.find((s) => s.id === slotId)
+          if (!isSlotUnlocked(slot, newTheme.id, unlockedIds)) return
+
+          const newTrack = buildTrack(slotId, newTheme)
+          startTrackAt(newTrack, at)
+          tracksRef.current[slotId] = newTrack
+          stillPlaying.push(slotId)
+        })
+
+        const stopped = playingRef.current.length - stillPlaying.length
+        playingRef.current = stillPlaying
+        setPlayingIds([...stillPlaying])
+        if (stillPlaying.length === 0) Tone.getTransport().stop()
+
+        setMessage(stopped > 0
+          ? `🎚️ Switching to ${newTheme.name}. ${stopped} pad${stopped !== 1 ? 's are' : ' is'} locked there and stopped.`
+          : `🎚️ Switching to ${newTheme.name} on the next bar…`)
       } else {
-        const missing = (character.cost - tokens).toFixed(1)
-        setMessage(`🔒 ${character.name} costs ${character.cost.toFixed(1)} tokens. You need ${missing} more.`)
+        setMessage('')
+      }
+      onThemeChange(newTheme.id)
+    } catch (err) {
+      console.error('Theme switch error:', err)
+      setMessage(`Audio error: ${err.message}`)
+    }
+  }
+
+  // ── Click on "Unlock All Beats" (Demo Mode only) ──────────────────────────
+  function handleUnlockAll() {
+    onUnlockAll()
+    setMessage(`🔓 All ${SLOTS.length} pads in every theme, plus every trail effect, unlocked for this Demo Sandbox!`)
+  }
+
+  // ── Change one slot's note speed ──────────────────────────────────────────
+  // If that slot is playing, its loop swaps to the new speed on the next bar,
+  // so it never drifts off the beat.
+  function handleNoteSpeed(slot, speed) {
+    if ((noteSpeedsRef.current[slot.id] || 1) === speed) return
+
+    noteSpeedsRef.current = { ...noteSpeedsRef.current, [slot.id]: speed }
+    setNoteSpeeds(noteSpeedsRef.current)
+
+    try {
+      const oldTrack = tracksRef.current[slot.id]
+      const transport = Tone.getTransport()
+      if (oldTrack && transport.state === 'started') {
+        const at = nextBar()
+        retireTrack(oldTrack, at)
+        const newTrack = buildTrack(slot.id, theme, speed)
+        startTrackAt(newTrack, at)
+        tracksRef.current[slot.id] = newTrack
+      }
+
+      // Restart a running preview so you hear the new speed
+      if (previewRef.current && previewRef.current.slotId === slot.id) startPreview(slot)
+    } catch (err) {
+      console.error('Note speed error:', err)
+      setMessage(`Audio error: ${err.message}`)
+    }
+  }
+
+  // ── Click on a slot ───────────────────────────────────────────────────────
+  async function handleSlotClick(slot) {
+    const instrument = theme.slots[slot.id]
+    const isUnlocked = isSlotUnlocked(slot, theme.id, unlockedIds)
+
+    // Locked: try to buy it (for this theme only)
+    if (!isUnlocked) {
+      const bought = onUnlock(unlockKey(theme.id, slot.id), slot.cost)
+      if (bought) {
+        setMessage(`🔓 Unlocked ${instrument.name} in ${theme.name}! Click it to play.`)
+      } else {
+        const missing = (slot.cost - tokens).toFixed(1)
+        setMessage(`🔒 ${instrument.name} costs ${slot.cost.toFixed(1)} tokens. You need ${missing} more.`)
       }
       return
     }
@@ -416,13 +473,17 @@ function BeatboxStudio({ tokens, unlockedIds, onUnlock }) {
       // Browsers only allow audio after a click, so we start it here.
       await Tone.start()
 
-      if (playingRef.current.includes(character.id)) {
-        stopTrack(character.id)
-        playingRef.current = playingRef.current.filter((id) => id !== character.id)
-        if (playingRef.current.length === 0) Tone.getTransport().stop()
+      // Don't play the same instrument twice if it's still being previewed
+      if (previewRef.current && previewRef.current.slotId === slot.id) stopPreview()
+
+      if (playingRef.current.includes(slot.id)) {
+        stopSlot(slot.id)
+        playingRef.current = playingRef.current.filter((id) => id !== slot.id)
+        stopClockIfSilent()
       } else {
-        startTrack(character)
-        playingRef.current = [...playingRef.current, character.id]
+        tracksRef.current[slot.id] = buildTrack(slot.id, theme)
+        launchTrack(tracksRef.current[slot.id])
+        playingRef.current = [...playingRef.current, slot.id]
       }
       setPlayingIds([...playingRef.current])
       setMessage('')
@@ -433,93 +494,192 @@ function BeatboxStudio({ tokens, unlockedIds, onUnlock }) {
   }
 
   return (
-    <div className="rounded-2xl border border-gray-700 bg-gray-900 p-4">
+    // --accent feeds the player's color into the .beat-glow animation (index.css)
+    <section className="rounded-2xl border border-slate-800 bg-slate-900/60 shadow-xl shadow-black/40 p-4"
+             style={{ '--accent': accentColor }}>
 
       {/* ── Studio header ── */}
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div>
-          <h2 className="text-lg font-bold tracking-widest uppercase">🎧 Beatbox Studio</h2>
-          <p className="text-xs text-gray-400">{BPM} BPM · {playingIds.length} of {CHARACTERS.length} playing</p>
+          <h2 className="flex items-center gap-2 text-base sm:text-lg font-bold tracking-widest uppercase text-slate-100">
+            🎧 Beatbox Studio
+            {/* Beat pulse: throbs in the player's color while music plays */}
+            {playingIds.length > 0 && (
+              <span className="beat-glow h-2.5 w-2.5 rounded-full" style={{ background: accentColor }}
+                    aria-hidden="true" />
+            )}
+            {/* Shown while the map is adding musical tension */}
+            {tension && playingIds.length > 0 && (
+              <span className="rounded-full border border-orange-400/60 px-2 text-[10px] font-bold tracking-wider text-orange-300">
+                TENSION
+              </span>
+            )}
+          </h2>
+          <p className="text-xs text-slate-400">
+            <span style={{ color: theme.color }}>{theme.name}</span>
+            {' '}· {BPM} BPM · {playingIds.length} of {SLOTS.length} playing
+          </p>
         </div>
-        <button
-          onClick={stopAll}
-          disabled={playingIds.length === 0}
-          className="px-4 py-2 rounded-full text-sm font-semibold border border-gray-600
-                     bg-gray-800 hover:bg-red-700 disabled:opacity-40
-                     disabled:hover:bg-gray-800 transition-colors"
-        >
-          ⏹ Stop All / Clear Stage
-        </button>
+
+        <div className="flex flex-wrap gap-2">
+          {/* Demo Mode only: open every slot for free */}
+          {onUnlockAll && !isEverythingUnlocked && (
+            <button
+              onClick={handleUnlockAll}
+              className="px-4 py-2 rounded-full text-sm font-bold bg-violet-600 text-white
+                         hover:bg-violet-500 shadow-[0_0_14px_rgba(139,92,246,0.45)] transition-colors"
+            >
+              🔓 Unlock All (Demo)
+            </button>
+          )}
+          <button
+            onClick={stopAll}
+            disabled={playingIds.length === 0 && !previewId}
+            className="px-4 py-2 rounded-full text-sm font-semibold border border-slate-700
+                       bg-slate-800 text-slate-200 hover:bg-rose-700 hover:border-rose-600
+                       disabled:opacity-40 disabled:hover:bg-slate-800 disabled:hover:border-slate-700
+                       transition-colors"
+          >
+            ⏹ Stop All<span className="hidden sm:inline"> / Clear Stage</span>
+          </button>
+        </div>
       </div>
 
-      {/* ── The 8 characters ── */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
-        {CHARACTERS.map((character) => {
-          const isUnlocked = unlockedIds.includes(character.id)
-          const isPlaying = playingIds.includes(character.id)
-          const canAfford = tokens >= character.cost
-
+      {/* ── Theme selector: a 2-column grid on phones, one row on bigger screens ── */}
+      <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:w-fit gap-1 mb-4 p-1 rounded-2xl
+                      bg-slate-950 border border-slate-800"
+           role="group" aria-label="Music theme">
+        {THEMES.map((t) => {
+          const isActive = t.id === theme.id
           return (
             <button
-              key={character.id}
-              onClick={() => handleCharacterClick(character)}
-              className={`relative flex flex-col items-center gap-1 rounded-xl border-2 px-2 py-4
-                          text-center transition-all duration-200 bg-gray-950
-                          ${isPlaying ? 'character-playing' : ''}
-                          ${!isUnlocked ? 'opacity-70 hover:opacity-100' : ''}`}
-              style={{
-                borderColor: isUnlocked ? character.color : '#374151',
-                // The glow only shows while the loop is playing
-                boxShadow: isPlaying
-                  ? `0 0 18px 4px ${character.color}, inset 0 0 14px ${character.color}55`
-                  : 'none',
-              }}
+              key={t.id}
+              onClick={() => handleThemeClick(t)}
+              aria-pressed={isActive}
+              className={`px-4 py-1.5 rounded-full text-sm font-semibold whitespace-nowrap transition-colors
+                          ${isActive ? 'text-slate-950' : 'text-slate-300 hover:bg-slate-800'}`}
+              style={isActive ? { background: t.color, boxShadow: `0 0 12px ${t.color}88` } : undefined}
             >
-              {/* Menacing JoJo-style sound effect, only while playing */}
-              {isPlaying && (
-                <span
-                  className="absolute -top-2 right-1 text-xs font-black jojo-menacing"
-                  style={{ color: character.color }}
-                >
-                  ゴゴゴ
-                </span>
-              )}
-
-              <span
-                className="text-4xl"
-                style={{ filter: isUnlocked ? 'none' : 'grayscale(1)' }}
-              >
-                {character.emoji}
-              </span>
-
-              <span className="text-xs font-bold leading-tight min-h-[2rem] flex items-center">
-                {character.name}
-              </span>
-
-              {/* Status line: cost, ready, or playing */}
-              {isUnlocked ? (
-                <span
-                  className="text-[11px] font-semibold"
-                  style={{ color: isPlaying ? character.color : '#9ca3af' }}
-                >
-                  {isPlaying ? '▶ Playing' : character.cost === 0 ? 'Free' : 'Ready'}
-                </span>
-              ) : (
-                <span
-                  className={`text-[11px] font-bold rounded-full px-2 py-0.5
-                              ${canAfford ? 'bg-yellow-400 text-gray-900' : 'bg-gray-800 text-gray-400'}`}
-                >
-                  🔒 {character.cost.toFixed(1)} 🎵
-                </span>
-              )}
+              {t.emoji} {t.name}
             </button>
           )
         })}
       </div>
 
+      {/* ── The 12 pads: 2 per row on phones, 4 on tablets, 6 on laptops ── */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+        {SLOTS.map((slot, index) => {
+          const instrument = theme.slots[slot.id]
+          const isUnlocked = isSlotUnlocked(slot, theme.id, unlockedIds)
+          const isPlaying = playingIds.includes(slot.id)
+          const isPreviewing = previewId === slot.id
+          const isSounding = isPlaying || isPreviewing
+          const canAfford = tokens >= slot.cost
+
+          return (
+            // The card is a <div> holding two separate buttons (the slot itself
+            // and "Preview"), because a button can't contain another button.
+            <div
+              key={slot.id}
+              className={`relative flex flex-col items-center rounded-xl border-2 bg-slate-950
+                          transition-colors duration-200
+                          ${isPlaying ? 'character-playing beat-glow' : isPreviewing ? 'character-playing' : ''}
+                          ${!isUnlocked && !isPreviewing ? 'opacity-70 hover:opacity-100' : ''}`}
+              style={{
+                borderColor: isPlaying ? accentColor : isUnlocked || isPreviewing ? slot.color : '#1e293b',
+                // Playing pads pulse with the beat in the player's color (the
+                // .beat-glow animation); previewing pads get a soft glow
+                boxShadow: isPreviewing && !isPlaying ? `0 0 10px 2px ${slot.color}66` : undefined,
+              }}
+            >
+              {/* The slot itself: unlock it, or turn its loop on/off */}
+              <button
+                onClick={() => handleSlotClick(slot)}
+                className="flex flex-col items-center gap-1 w-full px-2 pt-4 pb-2 text-center"
+              >
+                {/* Pad number, or a badge for the two premium evolution pads */}
+                {slot.tier ? (
+                  <span
+                    className={`rounded-full px-2 text-[10px] font-black uppercase tracking-widest text-slate-950
+                                ${slot.tier === 'mythic' ? 'mythic-badge' : ''}`}
+                    style={{ background: slot.color }}
+                  >
+                    {TIER_LABELS[slot.tier]}
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-slate-500 font-semibold">#{index + 1}</span>
+                )}
+
+                <span
+                  className="text-4xl"
+                  style={{ filter: isUnlocked || isPreviewing ? 'none' : 'grayscale(1)' }}
+                >
+                  {instrument.emoji}
+                </span>
+
+                <span className="text-xs font-bold leading-tight min-h-[2rem] flex items-center text-slate-100">
+                  {instrument.name}
+                </span>
+
+                {/* Status line: cost, ready, or playing */}
+                {isUnlocked ? (
+                  <span
+                    className="text-[11px] font-semibold"
+                    style={{ color: isPlaying ? slot.color : '#94a3b8' }}
+                  >
+                    {isPlaying ? '▶ Playing' : slot.cost === 0 ? 'Free' : 'Ready'}
+                  </span>
+                ) : (
+                  <span
+                    className={`text-[11px] font-bold rounded-full px-2 py-0.5
+                                ${canAfford ? 'bg-yellow-400 text-slate-900' : 'bg-slate-800 text-slate-400'}`}
+                  >
+                    🔒 {slot.cost.toFixed(1)} 🎵
+                  </span>
+                )}
+              </button>
+
+              {/* Note speed: how often this instrument's notes play */}
+              <div className="mb-2 flex rounded-full border border-slate-800 bg-slate-900 p-0.5"
+                   role="group" aria-label={`${instrument.name} note speed`}>
+                {NOTE_SPEEDS.map((speed) => {
+                  const isActive = (noteSpeeds[slot.id] || 1) === speed
+                  return (
+                    <button
+                      key={speed}
+                      onClick={() => handleNoteSpeed(slot, speed)}
+                      aria-pressed={isActive}
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold transition-colors
+                        ${isActive ? 'text-slate-950' : 'text-slate-400 hover:text-slate-100'}`}
+                      style={isActive ? { background: slot.color } : undefined}
+                    >
+                      {speed}x
+                    </button>
+                  )
+                })}
+              </div>
+
+              {/* Preview button, only on locked slots */}
+              {!isUnlocked && (
+                <button
+                  onClick={() => (isPreviewing ? stopPreview() : startPreview(slot))}
+                  className={`mb-3 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors
+                    ${isPreviewing
+                      ? 'border-transparent text-slate-900'
+                      : 'border-slate-700 text-slate-300 hover:bg-slate-800'}`}
+                  style={isPreviewing ? { background: slot.color } : undefined}
+                >
+                  {isPreviewing ? '⏹ Previewing…' : '🎧 Preview (5s)'}
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
       {/* ── Message line ── */}
-      <p className="mt-3 text-sm text-center text-gray-300 min-h-[1.25rem]">{message}</p>
-    </div>
+      <p className="mt-3 text-sm text-center text-slate-300 min-h-[1.25rem]">{message}</p>
+    </section>
   )
 }
 

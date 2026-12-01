@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Sync Specs & README on Component Save",
+      "description": "Automatically checks that .kiro/specs/idea.md and README.md stay aligned when core components are saved.",
+      "trigger": "PostFileSave",
+      "matcher": "src/components/.*\\.jsx$",
+      "action": {
+        "type": "agent",
+        "prompt": "A core component in src/components/ was saved. Verify that .kiro/specs/idea.md and README.md accurately match the current gameplay, 8 Phantom Rivals, and Beatbox Studio features, and update them if needed."
+      }
+    }
+  ]
+}

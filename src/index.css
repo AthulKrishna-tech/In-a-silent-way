@@ -4,45 +4,297 @@
 @tailwind utilities;
 
 /*
+  Color palette (used across the app):
+    Midnight slate  #020617  page background
+    Electric violet #8b5cf6  the player and their turf
+    Phantom rivals  crimson #f43f5e · amber #f59e0b · cyan #22d3ee
+*/
+
+/* Behind everything (also shows when a phone over-scrolls the page) */
+html,
+body {
+  background: #020617;
+}
+
+/* Page background: midnight slate with a faint violet glow at the top */
+.app-bg {
+  background:
+    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(139, 92, 246, 0.18), transparent 70%),
+    #020617;
+}
+
+/* ─── Map ─────────────────────────────────────────────────────────────────── */
+
+/*
   Dark-mode filter for OpenStreetMap tiles.
-
-  OSM tiles are light-coloured by default. We apply a CSS filter to the
-  Leaflet tile pane (the layer that holds all the map images) to invert
-  the colours and rotate the hue, which turns the light map dark while
-  keeping roads and labels readable.
-
-  Breakdown of each filter step:
-    invert(100%)         — flips light ↔ dark (white becomes black, etc.)
-    hue-rotate(180deg)   — corrects the colour shift that invert introduces
-    brightness(95%)      — pulls back a touch of brightness so it's not too dim
-    contrast(90%)        — softens contrast slightly so it feels like a game map
-
-  .leaflet-tile-pane is the specific div Leaflet uses for map tile images.
-  Targeting it means UI overlays (markers, polygons, zoom controls) are
-  NOT filtered and keep their true colours.
+  OSM tiles are light by default. Inverting them and rotating the hue turns
+  the map dark while keeping roads and labels readable. The last steps dim
+  and desaturate it slightly so it blends with the midnight-slate page.
+  Only the tile layer is filtered, so markers and zones keep their colors.
 */
 .leaflet-tile-pane {
-  filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+  filter: invert(100%) hue-rotate(180deg) brightness(85%) contrast(90%) saturate(70%);
+}
+
+/* No light-grey flash before the tiles load */
+.leaflet-container {
+  background: #020617;
+  font-family: inherit;
+}
+
+/* Dark zoom buttons and attribution to match the theme */
+.leaflet-bar a,
+.leaflet-bar a:hover {
+  background: #0f172a;
+  color: #e2e8f0;
+  border-bottom-color: #1e293b;
+}
+.leaflet-bar {
+  border: 1px solid #1e293b !important;
+}
+.leaflet-control-attribution {
+  background: rgba(2, 6, 23, 0.75) !important;
+  color: #94a3b8 !important;
+}
+.leaflet-control-attribution a {
+  color: #a78bfa !important;
 }
 
 /*
-  Beatbox Studio animations (JoJo-style "pose" while a loop is playing).
-  0.5s matches one beat at 120 BPM, so the characters bob in time.
+  Glowing territory borders. Leaflet draws zones as SVG paths; a CSS
+  drop-shadow filter makes the border glow. Phantom zones also "breathe"
+  slowly, so rival turf feels a little ghostly.
 */
-@keyframes jojo-bob {
-  from { transform: translateY(0) rotate(-1.5deg) scale(1); }
-  to   { transform: translateY(-5px) rotate(1.5deg) scale(1.05); }
+.player-zone {
+  filter: drop-shadow(0 0 5px #8b5cf6);
 }
-.character-playing {
-  animation: jojo-bob 0.5s ease-in-out infinite alternate;
+/* The glow matches the color the player picked (see src/game/style.js) */
+.player-zone-cyan    { filter: drop-shadow(0 0 5px #22d3ee); }
+.player-zone-gold    { filter: drop-shadow(0 0 5px #facc15); }
+.player-zone-emerald { filter: drop-shadow(0 0 5px #10b981); }
+.player-zone-magenta { filter: drop-shadow(0 0 5px #ec4899); }
+.player-zone-crimson { filter: drop-shadow(0 0 5px #ef4444); }
+
+/* ─── Trail effects ───────────────────────────────────────────────────────── */
+
+/* Neon Pulse: the soft outer line breathes in and out */
+@keyframes neon-pulse {
+  0%, 100% { stroke-opacity: 0.2; }
+  50%      { stroke-opacity: 0.55; }
+}
+.trail-neon {
+  filter: drop-shadow(0 0 6px currentColor);
+  animation: neon-pulse 1.2s ease-in-out infinite;
 }
 
-/* The "ゴゴゴ" menacing text shakes while playing */
-@keyframes jojo-shake {
-  0%, 100% { transform: translate(0, 0); }
-  25%      { transform: translate(-1px, 1px); }
-  75%      { transform: translate(1px, -1px); }
+/* Fire Path: the trail and the territory border flicker like flames */
+@keyframes fire-flicker {
+  0%, 100% { filter: drop-shadow(0 0 4px #f97316) drop-shadow(0 0 10px #ef4444); }
+  50%      { filter: drop-shadow(0 0 8px #fde047) drop-shadow(0 0 16px #f97316); }
 }
-.jojo-menacing {
-  animation: jojo-shake 0.15s linear infinite;
+.trail-fire,
+.zone-fire {
+  animation: fire-flicker 0.6s ease-in-out infinite;
+}
+@keyframes flame-dance {
+  0%, 100% { transform: translateY(0) scale(1) rotate(-4deg); opacity: 0.9; }
+  50%      { transform: translateY(-3px) scale(1.15) rotate(4deg); opacity: 1; }
+}
+.flame-marker {
+  display: inline-block;
+  font-size: 16px;
+  pointer-events: none;
+  filter: drop-shadow(0 0 4px #f97316);
+  animation: flame-dance 0.5s ease-in-out infinite;
+}
+
+/* Thunder Trail: quick, uneven flashes like an electric arc */
+@keyframes thunder-flash {
+  0%, 100% { filter: drop-shadow(0 0 4px #facc15); stroke-opacity: 0.9; }
+  20%      { filter: drop-shadow(0 0 12px #ffffff) drop-shadow(0 0 20px #facc15); stroke-opacity: 1; }
+  25%      { stroke-opacity: 0.4; }
+  60%      { filter: drop-shadow(0 0 6px #fde047); stroke-opacity: 1; }
+}
+.trail-thunder {
+  animation: thunder-flash 0.9s linear infinite;
+}
+
+/* The "Mythic" pad badge shimmers through a rainbow */
+@keyframes mythic-shimmer {
+  0%   { filter: hue-rotate(0deg); }
+  100% { filter: hue-rotate(360deg); }
+}
+.mythic-badge {
+  animation: mythic-shimmer 4s linear infinite;
+}
+@keyframes phantom-breathe {
+  0%, 100% { stroke-opacity: 0.55; }
+  50%      { stroke-opacity: 1; }
+}
+.phantom-zone {
+  animation: phantom-breathe 3s ease-in-out infinite;
+}
+.phantom-mandom { filter: drop-shadow(0 0 6px #f43f5e); }
+.phantom-sugar  { filter: drop-shadow(0 0 6px #f59e0b); }
+.phantom-wired  { filter: drop-shadow(0 0 6px #22d3ee); }
+.phantom-tomb   { filter: drop-shadow(0 0 6px #4ade80); }
+
+/* Frenzy Mode: a fast, crackling aura around the rival's orb */
+@keyframes frenzy-aura {
+  0%, 100% { box-shadow: 0 0 8px 2px #facc15, 0 0 18px 6px currentColor; transform: scale(1); }
+  50%      { box-shadow: 0 0 14px 4px #fde047, 0 0 28px 10px currentColor; transform: scale(1.25); }
+}
+.phantom-frenzy {
+  animation: frenzy-aura 0.35s ease-in-out infinite;
+  border-color: #fde047 !important;
+}
+.phantom-kraft  { filter: drop-shadow(0 0 6px #f472b6); }
+.phantom-tusk   { filter: drop-shadow(0 0 6px #e2e8f0); }
+.phantom-scary  { filter: drop-shadow(0 0 6px #a3e635); }
+.phantom-big    { filter: drop-shadow(0 0 8px #60a5fa); }
+
+/*
+  Smooth movement for the player and the rivals.
+  Leaflet places each marker with a CSS transform. Animating that transform
+  over one movement step makes them glide instead of jump.
+    player: one Demo Mode step = 0.4s
+    rivals: one bot tick       = 1s
+*/
+.glide-player {
+  transition: transform 0.4s linear;
+}
+.glide-bot {
+  transition: transform 1s linear;
+}
+/* While zooming, markers must jump straight to their new spot */
+.map-zooming .glide-player,
+.map-zooming .glide-bot {
+  transition: none;
+}
+
+/* Phantom Rival marker: a see-through glowing orb with a pulsing halo */
+@keyframes phantom-halo {
+  0%, 100% { transform: scale(1);   opacity: 0.55; }
+  50%      { transform: scale(1.6); opacity: 0; }
+}
+.phantom-orb {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  margin: 1px auto 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+}
+.phantom-orb::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  animation: phantom-halo 2s ease-out infinite;
+}
+.phantom-label {
+  text-align: center;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  text-shadow: 0 0 6px currentColor, 0 1px 2px #000;
+}
+
+/* ─── "ゴゴゴゴ" turf-clash effects (the ONLY place Katakana is used) ─────── */
+
+/* Floating text over the zone where the clash happened */
+.map-sfx-marker {
+  pointer-events: none;
+  background: none;
+  border: none;
+}
+@keyframes map-sfx-rise {
+  0%   { opacity: 0; transform: translateY(12px) skewX(-12deg) scale(0.6); }
+  15%  { opacity: 1; transform: translateY(0) skewX(-12deg) scale(1.15); }
+  25%  { transform: translateY(-4px) skewX(-12deg) scale(1); }
+  100% { opacity: 0; transform: translateY(-48px) skewX(-12deg) scale(1.25); }
+}
+.map-sfx {
+  width: 100%;
+  text-align: center;
+  font-size: 36px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: -2px;
+  white-space: nowrap;
+  -webkit-text-stroke: 1.5px #000;
+  animation: map-sfx-rise 2.2s ease-out forwards;
+}
+/* The player stole turf: violet, the player's color */
+.map-sfx-steal {
+  color: #c4b5fd;
+  text-shadow: 0 0 14px #8b5cf6, 3px 3px 0 #2e1065;
+}
+/* A rival challenged the player's turf: crimson, a warning */
+.map-sfx-challenge {
+  color: #fda4af;
+  text-shadow: 0 0 14px #f43f5e, 3px 3px 0 #4c0519;
+}
+
+/* The banner that slides in at the top of the map */
+@keyframes notice-in {
+  from { opacity: 0; transform: translateY(-10px) scale(0.97); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.notice {
+  animation: notice-in 0.25s ease-out;
+}
+
+/* Clash banners also shake once, like an impact */
+@keyframes clash-shake {
+  0%, 100% { transform: translateX(0); }
+  20%      { transform: translateX(-4px); }
+  40%      { transform: translateX(4px); }
+  60%      { transform: translateX(-2px); }
+  80%      { transform: translateX(2px); }
+}
+.notice-clash {
+  animation: notice-in 0.25s ease-out, clash-shake 0.4s ease-in-out 0.25s;
+}
+.clash-sfx {
+  display: inline-block;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: -1px;
+  transform: skewX(-12deg);
+}
+
+/* ─── Beatbox Studio ──────────────────────────────────────────────────────── */
+
+/*
+  Playing slots bob gently in time with the music.
+  0.5s is one beat at 120 BPM.
+*/
+@keyframes beat-bob {
+  from { transform: translateY(0) scale(1); }
+  to   { transform: translateY(-4px) scale(1.03); }
+}
+.character-playing {
+  animation: beat-bob 0.5s ease-in-out infinite alternate;
+}
+
+/*
+  Beat glow in the player's chosen color. The studio sets --accent to that
+  color, so changing your territory color also re-tints the music.
+*/
+@keyframes beat-glow {
+  from { box-shadow: 0 0 6px 1px var(--accent, #8b5cf6); }
+  to   { box-shadow: 0 0 22px 5px var(--accent, #8b5cf6), inset 0 0 8px var(--accent, #8b5cf6); }
+}
+.beat-glow {
+  animation: beat-glow 0.5s ease-in-out infinite alternate;
+}
+/* A playing pad both bobs and glows (two animations at once) */
+.character-playing.beat-glow {
+  animation:
+    beat-bob 0.5s ease-in-out infinite alternate,
+    beat-glow 0.5s ease-in-out infinite alternate;
 }

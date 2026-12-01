@@ -35,3 +35,23 @@
   5. **Carnatic:** Warm Tanpura drone (Sa-Pa-Sa), Mridangam-style rhythmic percussion (Adi Tala feel), Venu bamboo flute melody, and Kanjira accents using Melakarta ragas (like Mayamalavagowla or Kalyani).
 - Keep the same 8 unlock slots across themes so unlocking a slot unlocks that instrument tier across all 5 genres!
 - Add JJBA / Soundman visual sound-effect popups ("ゴゴゴゴ" / "ドドドド" / "ザワザワ") floating over captured territories and active beat pads.
+## Milestone 4: Moving AI Bots, D-Pad Demo Controls & Beat Previews
+- **Music Themes (Tone.js-Native):** Keep **Stand Synth**, **Jazz**, **Rock**, and **Lo-Fi Chill** (removing Classical/Carnatic while keeping the Eastern pluck lead inside Lo-Fi Chill).
+- **Beat Preview & Demo Unlock All:**
+  - Every locked beatboxer has a **"Preview (5s)"** button in both Real and Demo modes so players can audition any loop before buying.
+  - Demo Mode includes an **"Unlock All Beats"** button to test full 8-track mixes immediately.
+- **Moving AI Rival Bots:**
+  - Spawn 3 moving AI rival runners near the player that patrol/walk loops slightly slower than the player's movement speed, dynamically claiming territory and creating live turf wars.
+- **Demo Mode Movement Controls:**
+  - Replace map click-to-teleport in Demo Mode with an on-screen D-pad + keyboard (`WASD` / Arrow keys) movement controller at realistic running speed (~15–20m per step/tick) so racing against the AI bots feels fair and fun.
+## Milestone 5: Unified Turf Boolean Math, 5 Rivals, Speed Controls & Dark Synth
+- **Unified Territory & Steal Subtraction:** Merge new player loops with existing player territory (`@turf/union`) into one continuous turf layer, and subtract stolen overlap (`@turf/difference`) from rival bot polygons so rival territory visibly shrinks when stolen.
+- **5 Phantom Rivals + 15s Respawn Elimination:** Increase AI rival bots from 3 to 5 (using single-word Stand names). If a rival's territory is completely wiped out/captured, eliminate that bot for **15 seconds** with a visible respawn timer before respawning it nearby.
+- **Demo Mode Speed Toggle:** Add a walking/running speed selector in Demo Mode (e.g., `1x Walk`, `1.5x Jog`, `2x Sprint`).
+- **Dark Synth / Kiroween Theme:** Add a 5th theme in the Beatbox Studio with eerie minor-key synth leads, heavy sub-bass, and dark/phonk-style percussion.
+- **Per-Note Speed Multiplier:** Let players adjust the rate/speed of individual beatboxer slots (e.g., `0.5x`, `1x`, `2x` note rate/subdivision) on the mixer.
+## Economy, Units & Theme Unlocks
+- **Clean Distance Units:** Support **Metric** (`m` / `km` / `km/h`) and **US Imperial** (`yd` / `mi` / `mph`) only (removing novelty Pumpkin/Reindeer units), ensuring unit/UI buttons blur focus on click so `WASD`/Arrow controls never lock up.
+- **Per-Theme Individual Unlocks:** Each theme (**Stand Synth**, **Jazz**, **Rock**, **Lo-Fi Chill**, **Dark Synth**) tracks its own locked/unlocked instruments (`themeId:instrumentId`) separately so unlocking a pad in Jazz does not unlock it in Rock or Dark Synth.
+- **Expanded 10-Pad Studio with High-Tier Premium Tones:** Expand each theme to **10 pads** (2 free starters + 6 standard pads costing `5.0` to `80.0` tokens + **2 high-tier Master/Encore premium tones** costing `150.0` and `300.0` tokens) to reward long 5 km+ runs without breaking the economy.
+- **Demo Mode Balance:** Keep Demo Mode unlocking individual pads per theme with scaled costs so players earn their loops instead of unlocking everything instantly.
