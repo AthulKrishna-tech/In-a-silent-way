@@ -25,3 +25,13 @@
   - 2 free starter instruments + 6 unlockable instruments priced for our scarce token economy (e.g., 5.0, 10.0, 18.0, 30.0, 50.0, 80.0 tokens).
   - Clicking unlocked characters toggles their loop on/off smoothly on the next musical bar.
 - First-time interactive Tutorial modal explaining Real GPS vs. Demo Mode, stealing Ghost Rival turf, and unlocking Soundman's beats.
+## Milestone 3: Multi-Genre Beatbox Themes & JJBA Sound Effects
+- Rename "Judge Demo Mode" to "Demo Mode" across the UI and tutorial.
+- Add 5 switchable musical themes in the Beatbox Studio (all synced at 120 BPM via Tone.js):
+  1. **Stand Cry (Default / Synthwave):** Heavy kicks, sub-bass, and sci-fi Stand synths.
+  2. **Jazz (Miles Davis Tribute):** Swung ride cymbal, walking upright bass, Rhodes electric piano chords, and muted trumpet lead.
+  3. **Rock:** Driving acoustic rock drums, distorted power-chord bass/guitar riffs, and high-energy lead.
+  4. **Western Classical:** Timpani pulse, pizzicato cello bassline, string ensemble chords, and harpsichord/flute arpeggio.
+  5. **Carnatic:** Warm Tanpura drone (Sa-Pa-Sa), Mridangam-style rhythmic percussion (Adi Tala feel), Venu bamboo flute melody, and Kanjira accents using Melakarta ragas (like Mayamalavagowla or Kalyani).
+- Keep the same 8 unlock slots across themes so unlocking a slot unlocks that instrument tier across all 5 genres!
+- Add JJBA / Soundman visual sound-effect popups ("ゴゴゴゴ" / "ドドドド" / "ザワザワ") floating over captured territories and active beat pads.
