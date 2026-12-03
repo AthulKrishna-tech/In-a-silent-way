@@ -105,25 +105,36 @@ function fillMissingTime(synth, method, index) {
   }
 }
 
-// Shorten an envelope's release (its "tail") to MAX_RELEASE_SECONDS
-function shortenRelease(envelope) {
-  if (envelope && toSeconds(envelope.release) > MAX_RELEASE_SECONDS) {
-    envelope.release = MAX_RELEASE_SECONDS
-  }
+// ─── Smooth envelopes ───────────────────────────────────────────────────────
+// A note that starts or stops instantly makes the speaker jump, which you
+// hear as a click. A tiny fade-in (attack) and fade-out (release) fixes it.
+const MIN_ATTACK_SECONDS = 0.015
+const MIN_RELEASE_SECONDS = 0.08
+
+// The smoothed { attack, release } for an envelope's settings
+function smoothedTimes(envelope) {
+  const attack = Math.max(MIN_ATTACK_SECONDS, toSeconds(envelope.attack))
+  const release = Math.min(MAX_RELEASE_SECONDS, Math.max(MIN_RELEASE_SECONDS, toSeconds(envelope.release)))
+  return { attack, release }
+}
+
+// Smooth one envelope in place (attack ≥ 15 ms, release 80–400 ms)
+function smoothEnvelope(envelope) {
+  if (!envelope) return
+  const { attack, release } = smoothedTimes(envelope)
+  envelope.attack = attack
+  envelope.release = release
 }
 
 // ─── Chord synths (PolySynth): voices, chord size, tails and timing ─────────
 function limitPolySynth(synth) {
   synth.maxPolyphony = VOICE_LIMIT
 
+  // Smooth every voice's envelopes (attack ≥ 15 ms, release 80–400 ms)
   const options = synth.get()
   const changes = {}
-  if (options.envelope && toSeconds(options.envelope.release) > MAX_RELEASE_SECONDS) {
-    changes.envelope = { release: MAX_RELEASE_SECONDS }
-  }
-  if (options.modulationEnvelope && toSeconds(options.modulationEnvelope.release) > MAX_RELEASE_SECONDS) {
-    changes.modulationEnvelope = { release: MAX_RELEASE_SECONDS }
-  }
+  if (options.envelope) changes.envelope = smoothedTimes(options.envelope)
+  if (options.modulationEnvelope) changes.modulationEnvelope = smoothedTimes(options.modulationEnvelope)
   if (Object.keys(changes).length > 0) synth.set(changes)
 
   // Every other way of playing or stopping notes gets an exact time too
@@ -155,8 +166,8 @@ function limitPolySynth(synth) {
 // earlier than the one before it: Tone.js throws an error, and the loop
 // stutters. This guard nudges any such note 1 ms after the previous one.
 function guardSingleNoteSynth(synth) {
-  shortenRelease(synth.envelope)
-  shortenRelease(synth.modulationEnvelope)
+  smoothEnvelope(synth.envelope)
+  smoothEnvelope(synth.modulationEnvelope)
 
   // Where the time argument sits: NoiseSynth is (duration, time) and
   // (time) to start; every other synth is (note, duration, time) and
@@ -233,9 +244,10 @@ function BeatboxStudio({
   // Tone.js objects live in refs: they are not shown on screen, so changing
   // them should not re-render the component.
   const masterRef = useRef(null)          // shared output: { input, nodes }
-  const tracksRef = useRef({})            // slot id → the track playing in that slot
-  const retiringRef = useRef(new Set())   // stopped tracks that are still fading out
-  const previewRef = useRef(null)         // { slotId, track, timer } while previewing
+  const entriesRef = useRef({})           // slot id → that pad's reusable instruments (this theme)
+  const tracksRef = useRef({})            // slot id → { entry, track } playing in that slot
+  const retiringRef = useRef(new Set())   // old-theme entries waiting to be freed
+  const previewRef = useRef(null)         // { slotId, entry, track, timer } while previewing
   const tensionRef = useRef(tension)      // is the player out drawing a trail?
   const tensionLoopRef = useRef(null)     // the beat-by-beat filter dip (Tone.Loop)
   const burstRef = useRef(null)           // { chime, filter } for the soft claim chime
@@ -248,10 +260,11 @@ function BeatboxStudio({
   //     drawing a capture trail it pulses lower to build suspense.
   //   - The trim turns the whole mix down a little as more pads play.
   //   - The compressor (-18 dB threshold, 3:1) glues the loops together.
-  //   - The limiter (-3 dB) stops the peaks from ever clipping.
+  //   - The limiter (-2 dB) stops the peaks from ever clipping.
+  // These are made once and shared by every pad (never rebuilt per pad).
   function getMaster() {
     if (!masterRef.current) {
-      const limiter = new Tone.Limiter(-3).toDestination()
+      const limiter = new Tone.Limiter(-2).toDestination()
       const compressor = new Tone.Compressor({
         threshold: -18,
         ratio: 3,
@@ -296,16 +309,18 @@ function BeatboxStudio({
       const frequency = master.tensionFilter.frequency
 
       if (on && !tensionLoopRef.current) {
-        // Every change uses the callback's `time` (never Tone.now())
+        // Every change uses the callback's `time` (never Tone.now()), and the
+        // filter always GLIDES: a quick 30 ms rise, then a slow fall. A sudden
+        // jump in a filter's frequency can be heard as a click.
         tensionLoopRef.current = new Tone.Loop((time) => runAtTime(time, () => {
-          frequency.cancelScheduledValues(time)
-          frequency.setValueAtTime(TENSION_HIGH_HZ, time)
-          frequency.exponentialRampToValueAtTime(TENSION_LOW_HZ, time + 0.4)
+          frequency.cancelAndHoldAtTime(time) // continue from wherever it is now
+          frequency.linearRampToValueAtTime(TENSION_HIGH_HZ, time + 0.03)
+          frequency.exponentialRampToValueAtTime(TENSION_LOW_HZ, time + 0.45)
         }), '4n').start()
       } else if (!on && tensionLoopRef.current) {
         tensionLoopRef.current.dispose()
         tensionLoopRef.current = null
-        frequency.cancelScheduledValues(Tone.now())
+        frequency.cancelAndHoldAtTime(Tone.now()) // freeze, then glide back open
         frequency.rampTo(OPEN_FILTER_HZ, 0.6)
       }
     } catch (err) {
@@ -361,15 +376,95 @@ function BeatboxStudio({
     playVictoryBurst()
   }, [claimBurstId])
 
-  // ── Build one slot's instrument + loop, at that slot's note speed ─────────
-  function buildTrack(slotId, themeToUse, speed = noteSpeedsRef.current[slotId] || 1) {
+  // ── A pad's instruments for the current theme: built ONCE, then reused ────
+  // Creating and destroying synths and effects while music plays is what
+  // causes clicks and pops. So each pad's instruments are built the first
+  // time that pad is played (or previewed) in a theme, and then kept:
+  // turning the pad off and on again, or changing its note speed, reuses
+  // the very same synths. They are only thrown away (once silent) when you
+  // switch to another theme, or when the studio closes.
+  //
+  // An "entry" is { themeId, slotId, base, bySpeed, silenceEventId }:
+  //   base    — the pad's loop at normal speed (with its instruments)
+  //   bySpeed — the loop at each note speed used so far: { 1: base, 2: ... }
+  function getEntry(slotId, themeToUse) {
+    const existing = entriesRef.current[slotId]
+    if (existing && existing.themeId === themeToUse.id) return existing
+    if (existing) retireEntries([existing], 0) // left over from another theme
+
     Tone.getTransport().bpm.value = BPM // note lengths like '8n' depend on the tempo
-    const track = themeToUse.slots[slotId].build(getMaster())
-    hardenInstruments(track.nodes) // voice limits, short tails, collision guard
-    // withNoteSpeed may rebuild the loop, so the callback is wrapped after it
-    const ready = withNoteSpeed(track, speed)
-    wrapPartCallback(ready)
-    return ready
+    const base = themeToUse.slots[slotId].build(getMaster())
+    hardenInstruments(base.nodes) // voice limits, smooth envelopes, collision guard
+    wrapPartCallback(base)
+    const entry = { themeId: themeToUse.id, slotId, base, bySpeed: { 1: base }, silenceEventId: undefined }
+    entriesRef.current[slotId] = entry
+    return entry
+  }
+
+  // ── The pad's loop at a note speed (a new loop, but the SAME instruments) ─
+  // withNoteSpeed throws away the loop it is given and makes a new one, so we
+  // hand it a copy with a harmless stand-in, keeping the original loop safe.
+  function trackAtSpeed(entry, speed) {
+    if (!entry.bySpeed[speed]) {
+      const sped = withNoteSpeed({ ...entry.base, part: { dispose() {} } }, speed)
+      wrapPartCallback(sped)
+      entry.bySpeed[speed] = sped
+    }
+    return entry.bySpeed[speed]
+  }
+
+  // Every loop (one per note speed) an entry has
+  function entryParts(entry) {
+    return Object.values(entry.bySpeed).map((track) => track.part)
+  }
+
+  // Cancel an entry's planned "release all notes" event, if it has one
+  function clearSilence(entry) {
+    if (entry.silenceEventId !== undefined) {
+      Tone.getTransport().clear(entry.silenceEventId)
+      entry.silenceEventId = undefined
+    }
+  }
+
+  // ── Throw away a theme's instruments once they have gone quiet ────────────
+  // `afterSeconds` is how long until they stop; FADE_SECONDS more lets the
+  // last notes ring out, so nothing is cut off while still sounding.
+  function retireEntries(entries, afterSeconds) {
+    entries.forEach((entry) => {
+      retiringRef.current.add(entry)
+      entry.disposeTimer = setTimeout(() => disposeEntry(entry), (afterSeconds + FADE_SECONDS) * 1000)
+    })
+  }
+
+  // ── Free an entry's instruments and loops for good ────────────────────────
+  function disposeEntry(entry) {
+    if (entry.disposed) return
+    entry.disposed = true
+    try {
+      clearTimeout(entry.disposeTimer)
+      retiringRef.current.delete(entry)
+      clearSilence(entry)
+      entryParts(entry).forEach((part) => part.dispose())
+      entry.base.nodes.forEach((node) => node.dispose())
+    } catch (err) {
+      console.warn('Could not free a pad:', err)
+    }
+  }
+
+  // ── Forget every loop's old start/stop history ────────────────────────────
+  // Used when the clock restarts from zero: without this, a loop that once
+  // played from (say) bar 2 to bar 6 would play that stretch again.
+  function resetAllParts() {
+    const entries = [...Object.values(entriesRef.current), ...retiringRef.current]
+    entries.forEach((entry) => {
+      entryParts(entry).forEach((part) => {
+        try {
+          part.cancel(0)
+        } catch (err) {
+          console.warn('Could not reset a loop:', err)
+        }
+      })
+    })
   }
 
   // ── The transport time of the next bar line ───────────────────────────────
@@ -388,64 +483,49 @@ function BeatboxStudio({
     track.part.start(at, at % loopSeconds)
   }
 
-  // ── Start a track: on the next bar, or right away if nothing is playing ───
-  // Returns the transport time the track starts at.
-  function launchTrack(track) {
+  // ── Start a pad's loop: at `at`, on the next bar, or right away ───────────
+  // (right away = nothing is playing yet, so the clock starts with it)
+  // Returns the transport time the loop starts at.
+  function playTrack(entry, track, at = null) {
     const transport = Tone.getTransport()
     transport.bpm.value = BPM
+    clearSilence(entry) // a pad turned back on must not be silenced by an old stop
 
     if (transport.state !== 'started') {
-      // Nothing is playing: throw away anything still fading out (so it can't
-      // replay when the clock restarts), then start the clock with this loop.
-      Array.from(retiringRef.current).forEach(disposeTrack)
+      resetAllParts() // so nothing from an earlier session replays
       track.part.start(0)
       transport.start('+0.1')
       return 0
     }
 
-    const at = nextBar()
-    startTrackAt(track, at)
-    return at
+    const when = at === null ? nextBar() : at
+    track.part.cancel(when) // drop a stop already planned for that moment
+    startTrackAt(track, when)
+    return when
   }
 
-  // ── Free a track's memory for good ────────────────────────────────────────
-  function disposeTrack(track) {
-    if (track.disposed) return
-    track.disposed = true
-    clearTimeout(track.disposeTimer)
-    retiringRef.current.delete(track)
-    if (track.silenceEventId !== undefined) {
-      Tone.getTransport().clear(track.silenceEventId)
-    }
-    track.part.dispose()
-    track.nodes.forEach((node) => node.dispose())
-  }
-
-  // ── Stop a track and throw it away a few seconds later ────────────────────
+  // ── Stop a pad's loop (its instruments are kept for next time) ────────────
   // at = transport time to stop at, or null to stop right now.
-  // Waiting before disposing lets the last notes ring out naturally.
-  function retireTrack(track, at = null) {
+  // silence = also release any held notes (not wanted when the same
+  // instruments carry straight on, e.g. a note-speed change).
+  function stopTrack(entry, track, at = null, silence = true) {
     const transport = Tone.getTransport()
+    const release = entry.base.silence
 
     if (at === null) {
       track.part.stop()
-      if (track.silence) track.silence()
+      clearSilence(entry)
+      if (silence && release) release()
     } else {
       track.part.stop(at)
-      if (track.silence) {
-        track.silenceEventId = transport.scheduleOnce(
-          (time) => runAtTime(time, () => track.silence(time)),
+      if (silence && release) {
+        clearSilence(entry)
+        entry.silenceEventId = transport.scheduleOnce(
+          (time) => runAtTime(time, () => release(time)),
           at
         )
       }
     }
-
-    retiringRef.current.add(track)
-    const secondsUntilStop = at === null ? 0 : Math.max(0, at - transport.seconds)
-    track.disposeTimer = setTimeout(
-      () => disposeTrack(track),
-      (secondsUntilStop + FADE_SECONDS) * 1000
-    )
   }
 
   // ── Stop the clock if nothing is left to play ─────────────────────────────
@@ -456,10 +536,19 @@ function BeatboxStudio({
   }
 
   // ── Stop one slot's loop ──────────────────────────────────────────────────
-  function stopSlot(slotId) {
-    const track = tracksRef.current[slotId]
+  // at = transport time to stop at, or null to stop right now
+  function stopSlot(slotId, at = null) {
+    const playing = tracksRef.current[slotId]
     delete tracksRef.current[slotId]
-    if (track) retireTrack(track)
+    if (playing) stopTrack(playing.entry, playing.track, at)
+  }
+
+  // ── Start one slot's loop (on the next bar, or at `at`) ───────────────────
+  function startSlot(slotId, themeToUse, at = null) {
+    const entry = getEntry(slotId, themeToUse)
+    const track = trackAtSpeed(entry, noteSpeedsRef.current[slotId] || 1)
+    playTrack(entry, track, at)
+    tracksRef.current[slotId] = { entry, track }
   }
 
   // ── Preview: play a locked slot for 5 seconds ─────────────────────────────
@@ -470,15 +559,16 @@ function BeatboxStudio({
       await Tone.start() // browsers only allow audio after a click
       stopPreview()      // only one preview at a time
 
-      const track = buildTrack(slot.id, theme)
-      const at = launchTrack(track)
-      retireTrack(track, at + PREVIEW_SECONDS) // schedule its stop right away
+      const entry = getEntry(slot.id, theme)
+      const track = trackAtSpeed(entry, noteSpeedsRef.current[slot.id] || 1)
+      const at = playTrack(entry, track)
+      stopTrack(entry, track, at + PREVIEW_SECONDS) // plan its stop right away
 
       const transport = Tone.getTransport()
       const msLeft = (Math.max(0, at - transport.seconds) + PREVIEW_SECONDS) * 1000
       const timer = setTimeout(finishPreview, msLeft + 100)
 
-      previewRef.current = { slotId: slot.id, track, timer }
+      previewRef.current = { slotId: slot.id, entry, track, timer }
       updateTrim()
       setPreviewId(slot.id)
       setMessage(`🎧 Previewing ${theme.slots[slot.id].name} for ${PREVIEW_SECONDS} seconds…`)
@@ -504,7 +594,11 @@ function BeatboxStudio({
   function stopPreview() {
     const preview = previewRef.current
     if (!preview) return
-    disposeTrack(preview.track)
+    try {
+      stopTrack(preview.entry, preview.track) // stop now (instruments are kept)
+    } catch (err) {
+      console.warn('Could not stop the preview:', err)
+    }
     finishPreview()
   }
 
@@ -529,8 +623,9 @@ function BeatboxStudio({
       transport.stop()
       if (previewRef.current) clearTimeout(previewRef.current.timer)
       previewRef.current = null
-      Object.values(tracksRef.current).forEach(disposeTrack)
-      Array.from(retiringRef.current).forEach(disposeTrack)
+      Object.values(entriesRef.current).forEach(disposeEntry)
+      Array.from(retiringRef.current).forEach(disposeEntry)
+      entriesRef.current = {}
       tracksRef.current = {}
       playingRef.current = []
       try {
@@ -561,24 +656,27 @@ function BeatboxStudio({
     try {
       stopPreview() // a preview belongs to the old theme
       const transport = Tone.getTransport()
+
+      // The old theme's instruments are retired (freed once they're silent);
+      // the new theme's are built as its pads start
+      const oldEntries = Object.values(entriesRef.current)
+      entriesRef.current = {}
+
       if (transport.state === 'started' && playingRef.current.length > 0) {
         const at = nextBar()
         const stillPlaying = []
 
         playingRef.current.forEach((slotId) => {
-          const oldTrack = tracksRef.current[slotId]
-          if (oldTrack) retireTrack(oldTrack, at)
-          delete tracksRef.current[slotId]
+          stopSlot(slotId, at)
 
           // Unlocks are per theme: a pad you own here may be locked there
           const slot = SLOTS.find((s) => s.id === slotId)
           if (!isSlotUnlocked(slot, newTheme.id, unlockedIds)) return
 
-          const newTrack = buildTrack(slotId, newTheme)
-          startTrackAt(newTrack, at)
-          tracksRef.current[slotId] = newTrack
+          startSlot(slotId, newTheme, at)
           stillPlaying.push(slotId)
         })
+        retireEntries(oldEntries, Math.max(0, at - transport.seconds))
 
         const stopped = playingRef.current.length - stillPlaying.length
         playingRef.current = stillPlaying
@@ -590,6 +688,7 @@ function BeatboxStudio({
           ? `🎚️ Switching to ${newTheme.name}. ${stopped} pad${stopped !== 1 ? 's are' : ' is'} locked there and stopped.`
           : `🎚️ Switching to ${newTheme.name} on the next bar…`)
       } else {
+        retireEntries(oldEntries, 0)
         setMessage('')
       }
       onThemeChange(newTheme.id)
@@ -615,14 +714,18 @@ function BeatboxStudio({
     setNoteSpeeds(noteSpeedsRef.current)
 
     try {
-      const oldTrack = tracksRef.current[slot.id]
+      // The same instruments carry on: only the loop's timing changes, so
+      // the old loop stops (without releasing notes) as the new one starts.
+      const playing = tracksRef.current[slot.id]
       const transport = Tone.getTransport()
-      if (oldTrack && transport.state === 'started') {
-        const at = nextBar()
-        retireTrack(oldTrack, at)
-        const newTrack = buildTrack(slot.id, theme, speed)
-        startTrackAt(newTrack, at)
-        tracksRef.current[slot.id] = newTrack
+      if (playing && transport.state === 'started') {
+        const newTrack = trackAtSpeed(playing.entry, speed)
+        if (newTrack !== playing.track) {
+          const at = nextBar()
+          stopTrack(playing.entry, playing.track, at, false)
+          playTrack(playing.entry, newTrack, at)
+          tracksRef.current[slot.id] = { entry: playing.entry, track: newTrack }
+        }
       }
 
       // Restart a running preview so you hear the new speed
@@ -663,8 +766,7 @@ function BeatboxStudio({
         playingRef.current = playingRef.current.filter((id) => id !== slot.id)
         stopClockIfSilent()
       } else {
-        tracksRef.current[slot.id] = buildTrack(slot.id, theme)
-        launchTrack(tracksRef.current[slot.id])
+        startSlot(slot.id, theme)
         playingRef.current = [...playingRef.current, slot.id]
       }
       updateTrim()
