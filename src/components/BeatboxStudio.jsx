@@ -45,6 +45,96 @@ const TENSION_LOW_HZ = 700
 // App.jsx and the achievements). Badge labels for the premium tiers:
 const TIER_LABELS = { master: 'Master', encore: 'Encore', mythic: 'Mythic' }
 
+// ─── Mixing safety (keeps 4–6 heavy loops clean on PC and phones) ───────────
+const MAX_CHORD_NOTES = 4         // a chord plays at most 4 notes at once
+const VOICE_LIMIT = 8             // 4 sounding + 4 still fading from the last chord
+const MAX_RELEASE_SECONDS = 0.4   // note tails end quickly so voices free up
+const MIN_NOTE_GAP = 0.001        // single-note synths: notes at least 1 ms apart
+const PADS_BEFORE_TRIM = 2        // up to 2 pads play at full volume...
+const TRIM_DB_PER_EXTRA_PAD = 2   // ...each extra pad lowers the whole mix by 2 dB
+const MAX_TRIM_DB = 12            // but never by more than 12 dB in total
+
+// A Tone time value (number or text like '8n') in seconds
+function toSeconds(value) {
+  return Tone.Time(value).toSeconds()
+}
+
+// Shorten an envelope's release (its "tail") to MAX_RELEASE_SECONDS
+function shortenRelease(envelope) {
+  if (envelope && toSeconds(envelope.release) > MAX_RELEASE_SECONDS) {
+    envelope.release = MAX_RELEASE_SECONDS
+  }
+}
+
+// ─── Chord synths (PolySynth): limit voices, chord size and tails ───────────
+function limitPolySynth(synth) {
+  synth.maxPolyphony = VOICE_LIMIT
+
+  const options = synth.get()
+  const changes = {}
+  if (options.envelope && toSeconds(options.envelope.release) > MAX_RELEASE_SECONDS) {
+    changes.envelope = { release: MAX_RELEASE_SECONDS }
+  }
+  if (options.modulationEnvelope && toSeconds(options.modulationEnvelope.release) > MAX_RELEASE_SECONDS) {
+    changes.modulationEnvelope = { release: MAX_RELEASE_SECONDS }
+  }
+  if (Object.keys(changes).length > 0) synth.set(changes)
+
+  // Big chords are trimmed to their first 4 notes (the extra notes in our
+  // voicings are octave doubles at the end of the list)
+  const original = synth.triggerAttackRelease.bind(synth)
+  synth.triggerAttackRelease = (notes, ...rest) => {
+    try {
+      const limited = Array.isArray(notes) ? notes.slice(0, MAX_CHORD_NOTES) : notes
+      return original(limited, ...rest)
+    } catch (err) {
+      console.warn('Chord skipped:', err)
+    }
+  }
+}
+
+// ─── Single-note synths (Synth, FMSynth, MembraneSynth, NoiseSynth, ...) ────
+// A single-note synth can't start two notes at the same moment, or a note
+// earlier than the one before it: Tone.js throws an error, and the loop
+// stutters. This guard nudges any such note 1 ms after the previous one.
+function guardSingleNoteSynth(synth) {
+  shortenRelease(synth.envelope)
+  shortenRelease(synth.modulationEnvelope)
+
+  // Where the time argument sits: NoiseSynth is (duration, time),
+  // every other synth is (note, duration, time)
+  const timeIndex = synth instanceof Tone.NoiseSynth ? 1 : 2
+  const original = synth.triggerAttackRelease.bind(synth)
+  let lastTime = 0
+
+  synth.triggerAttackRelease = (...args) => {
+    try {
+      // A note with no time would play "now"; give it an exact time instead
+      let time = args[timeIndex] === undefined ? Tone.now() : toSeconds(args[timeIndex])
+      if (time <= lastTime) time = lastTime + MIN_NOTE_GAP
+      lastTime = time
+      args[timeIndex] = time
+      return original(...args)
+    } catch (err) {
+      console.warn('Note skipped:', err)
+    }
+  }
+}
+
+// ─── Apply the safety rules to every instrument a theme built ───────────────
+// (Filters, delays and other effects have no triggerAttackRelease, so they
+// are left alone.)
+function hardenInstruments(nodes) {
+  nodes.forEach((node) => {
+    try {
+      if (node instanceof Tone.PolySynth) limitPolySynth(node)
+      else if (node && typeof node.triggerAttackRelease === 'function') guardSingleNoteSynth(node)
+    } catch (err) {
+      console.warn('Could not tune an instrument:', err) // it still plays, just untuned
+    }
+  })
+}
+
 // ─── The component ──────────────────────────────────────────────────────────
 // Props:
 //   tokens              — how many Music Tokens the player has
@@ -92,29 +182,47 @@ function BeatboxStudio({
   const isEverythingUnlocked = ALL_UNLOCK_KEYS.every((key) => unlockedIds.includes(key))
 
   // ── Shared output (created the first time it is needed) ───────────────────
-  // All loops → tension filter → compressor → limiter → speakers.
+  // All loops → tension filter → trim → compressor → limiter → speakers.
   //   - The tension filter is wide open normally; while the player is out
   //     drawing a capture trail it pulses lower to build suspense.
-  //   - A gentle compressor glues the loops together and adds punch.
-  //   - A limiter stops many loud loops from clipping the speakers.
+  //   - The trim turns the whole mix down a little as more pads play.
+  //   - The compressor (-18 dB threshold, 3:1) glues the loops together.
+  //   - The limiter (-3 dB) stops the peaks from ever clipping.
   function getMaster() {
     if (!masterRef.current) {
-      const limiter = new Tone.Limiter(-2).toDestination()
+      const limiter = new Tone.Limiter(-3).toDestination()
       const compressor = new Tone.Compressor({
         threshold: -18,
         ratio: 3,
         attack: 0.01,
         release: 0.2,
       }).connect(limiter)
-      const tensionFilter = new Tone.Filter(OPEN_FILTER_HZ, 'lowpass').connect(compressor)
+      const trim = new Tone.Volume(0).connect(compressor)
+      const tensionFilter = new Tone.Filter(OPEN_FILTER_HZ, 'lowpass').connect(trim)
       masterRef.current = {
         input: tensionFilter,
         tensionFilter,
-        nodes: [tensionFilter, compressor, limiter],
+        trim,
+        nodes: [tensionFilter, trim, compressor, limiter],
       }
       if (tensionRef.current) setTension(true) // the player was already outside
     }
     return masterRef.current.input
+  }
+
+  // ── Turn the mix down 2 dB for each pad beyond the first 2 ────────────────
+  // (a preview counts as a pad). Call this whenever pads start or stop.
+  function updateTrim() {
+    try {
+      const master = masterRef.current
+      if (!master) return
+      const sounding = playingRef.current.length + (previewRef.current ? 1 : 0)
+      const extraPads = Math.max(0, sounding - PADS_BEFORE_TRIM)
+      const trimDb = -Math.min(MAX_TRIM_DB, extraPads * TRIM_DB_PER_EXTRA_PAD)
+      master.trim.volume.rampTo(trimDb, 0.2) // a short glide, so there's no click
+    } catch (err) {
+      console.warn('Volume trim failed:', err)
+    }
   }
 
   // ── Map → music: tension while a capture trail is open ────────────────────
@@ -158,9 +266,10 @@ function BeatboxStudio({
         const filter = new Tone.Filter(900, 'lowpass').connect(masterRef.current.input)
         const chime = new Tone.PolySynth(Tone.Synth, {
           oscillator: { type: 'triangle' },
-          envelope: { attack: 0.08, decay: 0.3, sustain: 0.4, release: 0.6 },
+          envelope: { attack: 0.08, decay: 0.3, sustain: 0.4, release: MAX_RELEASE_SECONDS },
         }).connect(filter)
         chime.volume.value = -17
+        hardenInstruments([chime])
         burstRef.current = { chime, filter }
       }
 
@@ -194,6 +303,7 @@ function BeatboxStudio({
   function buildTrack(slotId, themeToUse, speed = noteSpeedsRef.current[slotId] || 1) {
     Tone.getTransport().bpm.value = BPM // note lengths like '8n' depend on the tempo
     const track = themeToUse.slots[slotId].build(getMaster())
+    hardenInstruments(track.nodes) // voice limits, short tails, collision guard
     return withNoteSpeed(track, speed)
   }
 
@@ -301,6 +411,7 @@ function BeatboxStudio({
       const timer = setTimeout(finishPreview, msLeft + 100)
 
       previewRef.current = { slotId: slot.id, track, timer }
+      updateTrim()
       setPreviewId(slot.id)
       setMessage(`🎧 Previewing ${theme.slots[slot.id].name} for ${PREVIEW_SECONDS} seconds…`)
     } catch (err) {
@@ -315,6 +426,7 @@ function BeatboxStudio({
     if (!preview) return
     clearTimeout(preview.timer)
     previewRef.current = null
+    updateTrim()
     setPreviewId(null)
     setMessage('')
     stopClockIfSilent()
@@ -333,6 +445,7 @@ function BeatboxStudio({
     stopPreview()
     Object.keys(tracksRef.current).forEach(stopSlot)
     playingRef.current = []
+    updateTrim()
     setPlayingIds([])
     Tone.getTransport().stop()
     setMessage('')
@@ -401,6 +514,7 @@ function BeatboxStudio({
 
         const stopped = playingRef.current.length - stillPlaying.length
         playingRef.current = stillPlaying
+        updateTrim()
         setPlayingIds([...stillPlaying])
         if (stillPlaying.length === 0) Tone.getTransport().stop()
 
@@ -485,6 +599,7 @@ function BeatboxStudio({
         launchTrack(tracksRef.current[slot.id])
         playingRef.current = [...playingRef.current, slot.id]
       }
+      updateTrim()
       setPlayingIds([...playingRef.current])
       setMessage('')
     } catch (err) {
