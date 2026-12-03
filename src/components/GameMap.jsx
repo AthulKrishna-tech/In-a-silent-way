@@ -4,7 +4,8 @@
 //   1. Shows a dark-mode map centered on the player's GPS location
 //      (falls back to London if GPS is blocked or unavailable).
 //   2. Runs 8 "Phantom Rival" bots that roam 150–600 m from the player,
-//      move at 0.9x the player's speed, bank their trails, claim turf and
+//      move at 0.9x the player's speed (0.7x in Demo Mode), bank their
+//      trails, claim turf and
 //      sometimes raid the player's territory (logic in src/game/bots.js).
 //   3. Demo Mode (controlled by App.jsx):
 //        ON  → steer with the on-screen D-pad or W/A/S/D / arrow keys:
@@ -57,8 +58,11 @@ import {
   BEHAVIORS,
   BOT_TICK_MS,
   BOT_TYPES,
-  FRENZY_BOOST_MS,
+  FRENZY_MS,
+  FRENZY_SPEED_RATIO,
   MIN_TERRITORY_SQ_METERS,
+  NORMAL_SPEED_RATIO,
+  PATROL_SPEED_MPS,
   RECYCLE_METERS,
   createBots,
   respawnBot,
@@ -260,6 +264,62 @@ const MAX_GPS_ACCURACY_METERS = 50   // ignore fixes less accurate than this
 
 // Show the same rival-challenge alert at most this often per rival
 const CHALLENGE_COOLDOWN_MS = 15000
+
+// ─── Rival pacing: speed and Frenzy rules ───────────────────────────────────
+// Demo Mode rivals are a bit slower, so players can outmaneuver them and
+// close loops. (Real GPS Mode keeps bots.js's 0.9x / 1.3x.)
+const DEMO_NORMAL_SPEED_RATIO = 0.7  // 70% of the player's speed
+const DEMO_FRENZY_SPEED_RATIO = 1.1  // 110% of the player's speed in Frenzy
+// Frenzy should feel like a rare event, not the normal state:
+const FRENZY_START_CHANCE = 0.025    // 2.5% chance per tick
+const FRENZY_BOOSTED_CHANCE = 0.3    // 30% per tick right after you rob that rival...
+const FRENZY_BOOST_MS = 3500         // ...for 3.5 seconds
+const FRENZY_COOLDOWN_MS = 12000     // a rival rests 12 s after a frenzy ends
+const MAX_FRENZIED_BOTS = 2          // never more than 2 rivals in Frenzy at once
+const BOT_MOVING_MPS = 0.5           // bots.js treats slower than this as "standing still"
+
+// ─── Decide whether a rival is in Frenzy Mode this tick ─────────────────────
+// Returns { frenzyUntil, frenzyCooldownUntil, started }.
+//   - A frenzy that is still running keeps going.
+//   - A frenzy that has just ended starts a 12-second cooldown.
+//   - Otherwise a new frenzy may start (2.5%, or 30% just after being
+//     robbed), but only if the rival isn't cooling down and fewer than 2
+//     rivals are already in Frenzy (`canStartMore`).
+function decideFrenzy(bot, time, canStartMore) {
+  if (bot.frenzyUntil && bot.frenzyUntil > time) {
+    return { frenzyUntil: bot.frenzyUntil, frenzyCooldownUntil: bot.frenzyCooldownUntil || 0, started: false }
+  }
+
+  const cooldownUntil = bot.frenzyUntil ? time + FRENZY_COOLDOWN_MS : bot.frenzyCooldownUntil || 0
+  const coolingDown = cooldownUntil > time
+  const boosted = bot.frenzyBoostUntil && bot.frenzyBoostUntil > time
+  const chance = boosted ? FRENZY_BOOSTED_CHANCE : FRENZY_START_CHANCE
+
+  if (!coolingDown && canStartMore && Math.random() < chance) {
+    return { frenzyUntil: time + FRENZY_MS, frenzyCooldownUntil: cooldownUntil, started: true }
+  }
+  return { frenzyUntil: null, frenzyCooldownUntil: cooldownUntil, started: false }
+}
+
+// ─── Move a rival one tick at exactly the speed we choose ───────────────────
+// stepBot (in bots.js) normally rolls its own Frenzy chance and moves at
+// 0.9x or 1.3x the player. Here GameMap decides instead:
+//   1. The bot is handed to stepBot already "in Frenzy" (a far-future
+//      frenzyUntil), so stepBot never starts a frenzy of its own and always
+//      uses its Frenzy speed ratio (FRENZY_SPEED_RATIO).
+//   2. The speed we pass in is scaled so that ratio gives our chosen speed:
+//      passed speed × FRENZY_SPEED_RATIO = base speed × the ratio we want.
+//   3. Afterwards the bot gets its real Frenzy state back.
+// A standing player still gives the usual patrol speed, so rivals keep roaming.
+function pacedStep(bot, world, playerSpeed, ratio, frenzy) {
+  const baseSpeed = playerSpeed > BOT_MOVING_MPS ? playerSpeed : PATROL_SPEED_MPS
+  const passedSpeed = Math.max(BOT_MOVING_MPS + 0.01, (baseSpeed * ratio) / FRENZY_SPEED_RATIO)
+  const stepped = stepBot(
+    { ...bot, frenzyUntil: world.now + 1e12 },
+    { ...world, playerSpeed: passedSpeed }
+  )
+  return { ...stepped, frenzyUntil: frenzy.frenzyUntil, frenzyCooldownUntil: frenzy.frenzyCooldownUntil }
+}
 
 // ─── Helper: which rivals would lose turf if this loop were claimed? ────────
 // Returns a list of bot names, e.g. ['Mandom', 'Wired'].
@@ -828,7 +888,9 @@ function GameMap({
   //   - Eliminated rivals wait (15 s, or 2.5 s for Scary), then respawn
   //     near the player (outside the player's turf).
   //   - A rival left more than 950 m behind is recycled up ahead.
-  //   - Rivals move at 0.9x the player's speed (1.3x in Frenzy Mode).
+  //   - Rivals move at 0.9x the player's speed (1.3x in Frenzy Mode), or
+  //     0.7x / 1.1x in Demo Mode. At most 2 rivals are in Frenzy at once,
+  //     and each rests 12 s after a frenzy (see decideFrenzy / pacedStep).
   //   - When a rival claims a slice, it carves that ground out of the
   //     OTHER rivals' turf (rivals never erase the player's turf).
   //   - A rival that runs across the player's unclosed trail CUTS it.
@@ -852,6 +914,14 @@ function GameMap({
       const playerPos = playerPosRef.current
       const playerSpeed = currentPlayerSpeed()
       const heading = playerHeadingRef.current
+
+      // Speed ratios for this mode, and how many rivals are in Frenzy now
+      const isDemo = demoModeRef.current
+      const normalRatio = isDemo ? DEMO_NORMAL_SPEED_RATIO : NORMAL_SPEED_RATIO
+      const frenzyRatio = isDemo ? DEMO_FRENZY_SPEED_RATIO : FRENZY_SPEED_RATIO
+      let frenziedCount = before.filter(
+        (b) => !b.eliminatedUntil && b.frenzyUntil && b.frenzyUntil > time
+      ).length
 
       let after = before.map((bot) => {
         try {
@@ -877,11 +947,13 @@ function GameMap({
             playerTrail: trailRef.current,
             playerSpeed,
           }
-          const moved = stepBot(bot, world)
-
-          // Did it just go into Frenzy Mode?
-          const wasFrenzied = bot.frenzyUntil && bot.frenzyUntil > time
-          if (moved.frenzyUntil && !wasFrenzied) frenzied.push(moved.name)
+          // Frenzy this tick? (cooldown + the 2-rival cap are checked here)
+          const frenzy = decideFrenzy(bot, time, frenziedCount < MAX_FRENZIED_BOTS)
+          if (frenzy.started) {
+            frenziedCount += 1
+            frenzied.push(bot.name)
+          }
+          const moved = pacedStep(bot, world, playerSpeed, frenzy.frenzyUntil ? frenzyRatio : normalRatio, frenzy)
 
           // Did it run across the player's unclosed trail?
           if (!cutBy && stepCrossesPath(bot.pos, moved.pos, trailRef.current)) cutBy = moved.name

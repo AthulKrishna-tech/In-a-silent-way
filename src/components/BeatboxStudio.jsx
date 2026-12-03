@@ -47,16 +47,62 @@ const TIER_LABELS = { master: 'Master', encore: 'Encore', mythic: 'Mythic' }
 
 // ─── Mixing safety (keeps 4–6 heavy loops clean on PC and phones) ───────────
 const MAX_CHORD_NOTES = 4         // a chord plays at most 4 notes at once
-const VOICE_LIMIT = 8             // 4 sounding + 4 still fading from the last chord
+const VOICE_LIMIT = 12            // voices per chord synth (sounding + fading)
 const MAX_RELEASE_SECONDS = 0.4   // note tails end quickly so voices free up
 const MIN_NOTE_GAP = 0.001        // single-note synths: notes at least 1 ms apart
 const PADS_BEFORE_TRIM = 2        // up to 2 pads play at full volume...
 const TRIM_DB_PER_EXTRA_PAD = 2   // ...each extra pad lowers the whole mix by 2 dB
 const MAX_TRIM_DB = 12            // but never by more than 12 dB in total
 
+// ─── The scheduling time of the loop callback that is running right now ─────
+// Tone.js calls each loop's callback slightly ahead of time with an exact
+// `time`. Every note inside it must use that `time` (Tone.now() would be
+// early and out of step, and Tone warns "Events scheduled inside of
+// scheduled callbacks should use the passed in scheduling time").
+// While a callback runs, its time is stored here, so a note that forgot to
+// pass a time gets the right one. It is null outside callbacks.
+let currentCallbackTime = null
+
+// Run `fn` as a scheduled callback at `time`, remembering that time
+function runAtTime(time, fn) {
+  const previous = currentCallbackTime
+  currentCallbackTime = time
+  try {
+    fn()
+  } catch (err) {
+    console.warn('A scheduled note was skipped:', err) // the loop keeps going
+  } finally {
+    currentCallbackTime = previous
+  }
+}
+
+// Wrap a loop (Tone.Part) so its callback always runs through runAtTime
+function wrapPartCallback(track) {
+  const original = track.part.callback
+  track.part.callback = (time, event) => runAtTime(time, () => original(time, event))
+}
+
 // A Tone time value (number or text like '8n') in seconds
 function toSeconds(value) {
   return Tone.Time(value).toSeconds()
+}
+
+// The time a note should play at: the one it was given, else the running
+// callback's time, else "now" (only for notes played outside any loop)
+function resolveTime(time) {
+  if (time !== undefined) return toSeconds(time)
+  return currentCallbackTime !== null ? currentCallbackTime : Tone.now()
+}
+
+// Fill in a missing time argument (at position `index`) for one method
+function fillMissingTime(synth, method, index) {
+  const original = synth[method]
+  if (typeof original !== 'function') return
+  const bound = original.bind(synth)
+  synth[method] = (...args) => {
+    args[index] = resolveTime(args[index])
+    return bound(...args)
+  }
 }
 
 // Shorten an envelope's release (its "tail") to MAX_RELEASE_SECONDS
@@ -66,7 +112,7 @@ function shortenRelease(envelope) {
   }
 }
 
-// ─── Chord synths (PolySynth): limit voices, chord size and tails ───────────
+// ─── Chord synths (PolySynth): voices, chord size, tails and timing ─────────
 function limitPolySynth(synth) {
   synth.maxPolyphony = VOICE_LIMIT
 
@@ -80,13 +126,24 @@ function limitPolySynth(synth) {
   }
   if (Object.keys(changes).length > 0) synth.set(changes)
 
-  // Big chords are trimmed to their first 4 notes (the extra notes in our
-  // voicings are octave doubles at the end of the list)
+  // Every other way of playing or stopping notes gets an exact time too
+  fillMissingTime(synth, 'triggerAttack', 1)   // (notes, time)
+  fillMissingTime(synth, 'triggerRelease', 1)  // (notes, time)
+  fillMissingTime(synth, 'releaseAll', 0)      // (time)
+
+  // Chords: at most 4 notes, and never more than the voices that are free.
+  // Tone.js drops notes it has no voice for (and logs a warning); checking
+  // first means we choose what to leave out: the top notes (in our voicings
+  // those are octave doubles), never the root.
   const original = synth.triggerAttackRelease.bind(synth)
-  synth.triggerAttackRelease = (notes, ...rest) => {
+  synth.triggerAttackRelease = (notes, duration, time, velocity) => {
     try {
-      const limited = Array.isArray(notes) ? notes.slice(0, MAX_CHORD_NOTES) : notes
-      return original(limited, ...rest)
+      const busy = Number.isFinite(synth.activeVoices) ? synth.activeVoices : 0
+      const free = Math.max(0, VOICE_LIMIT - busy)
+      const list = Array.isArray(notes) ? notes : [notes]
+      const playable = list.slice(0, Math.min(MAX_CHORD_NOTES, free))
+      if (playable.length === 0) return synth // every voice is busy: skip quietly
+      return original(Array.isArray(notes) ? playable : playable[0], duration, resolveTime(time), velocity)
     } catch (err) {
       console.warn('Chord skipped:', err)
     }
@@ -101,17 +158,21 @@ function guardSingleNoteSynth(synth) {
   shortenRelease(synth.envelope)
   shortenRelease(synth.modulationEnvelope)
 
-  // Where the time argument sits: NoiseSynth is (duration, time),
-  // every other synth is (note, duration, time)
-  const timeIndex = synth instanceof Tone.NoiseSynth ? 1 : 2
+  // Where the time argument sits: NoiseSynth is (duration, time) and
+  // (time) to start; every other synth is (note, duration, time) and
+  // (note, time) to start. Releasing is (time) for all of them.
+  const isNoise = synth instanceof Tone.NoiseSynth
+  const timeIndex = isNoise ? 1 : 2
+  fillMissingTime(synth, 'triggerAttack', isNoise ? 0 : 1)
+  fillMissingTime(synth, 'triggerRelease', 0)
+
   const original = synth.triggerAttackRelease.bind(synth)
   let lastTime = 0
 
   synth.triggerAttackRelease = (...args) => {
     try {
-      // A note with no time would play "now"; give it an exact time instead
-      let time = args[timeIndex] === undefined ? Tone.now() : toSeconds(args[timeIndex])
-      if (time <= lastTime) time = lastTime + MIN_NOTE_GAP
+      let time = resolveTime(args[timeIndex])
+      if (time <= lastTime) time = lastTime + MIN_NOTE_GAP // always move forward
       lastTime = time
       args[timeIndex] = time
       return original(...args)
@@ -235,11 +296,12 @@ function BeatboxStudio({
       const frequency = master.tensionFilter.frequency
 
       if (on && !tensionLoopRef.current) {
-        tensionLoopRef.current = new Tone.Loop((time) => {
+        // Every change uses the callback's `time` (never Tone.now())
+        tensionLoopRef.current = new Tone.Loop((time) => runAtTime(time, () => {
           frequency.cancelScheduledValues(time)
           frequency.setValueAtTime(TENSION_HIGH_HZ, time)
           frequency.exponentialRampToValueAtTime(TENSION_LOW_HZ, time + 0.4)
-        }, '4n').start()
+        }), '4n').start()
       } else if (!on && tensionLoopRef.current) {
         tensionLoopRef.current.dispose()
         tensionLoopRef.current = null
@@ -304,7 +366,10 @@ function BeatboxStudio({
     Tone.getTransport().bpm.value = BPM // note lengths like '8n' depend on the tempo
     const track = themeToUse.slots[slotId].build(getMaster())
     hardenInstruments(track.nodes) // voice limits, short tails, collision guard
-    return withNoteSpeed(track, speed)
+    // withNoteSpeed may rebuild the loop, so the callback is wrapped after it
+    const ready = withNoteSpeed(track, speed)
+    wrapPartCallback(ready)
+    return ready
   }
 
   // ── The transport time of the next bar line ───────────────────────────────
@@ -368,7 +433,10 @@ function BeatboxStudio({
     } else {
       track.part.stop(at)
       if (track.silence) {
-        track.silenceEventId = transport.scheduleOnce((time) => track.silence(time), at)
+        track.silenceEventId = transport.scheduleOnce(
+          (time) => runAtTime(time, () => track.silence(time)),
+          at
+        )
       }
     }
 
